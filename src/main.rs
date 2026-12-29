@@ -722,9 +722,6 @@ fn show_win32_window(window: &mut Window, show: bool) {
     }
 }
 
-#[cfg(not(windows))]
-fn show_win32_window(_window: &mut Window, _show: bool) {}
-
 fn main() {
     application()
         .with_assets(EmptyAssets)
