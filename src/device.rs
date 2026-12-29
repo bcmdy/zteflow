@@ -117,7 +117,10 @@ pub struct DeviceClient {
     password: String,
     mode: ApiMode,
     resolved: Option<ResolvedMode>,
+    at_base_override: Option<String>,
     agent: Agent,
+    logged_in: bool,
+    auth_failed: bool,
     relogin_count: u32,
     qci_backoff_until: Option<std::time::Instant>,
     qci_cmd: Option<String>,
@@ -141,7 +144,10 @@ impl DeviceClient {
                 ApiMode::Reqproc => Some(ResolvedMode::Reqproc),
                 ApiMode::Goform => Some(ResolvedMode::Goform),
             },
+            at_base_override: None,
             agent,
+            logged_in: false,
+            auth_failed: false,
             relogin_count: 0,
             qci_backoff_until: None,
             qci_cmd: None,
@@ -235,10 +241,16 @@ impl DeviceClient {
         match self.post_login(mode)? {
             LoginResult::Ok => {
                 self.resolved = Some(mode);
+                self.logged_in = true;
+                self.auth_failed = false;
                 self.relogin_count = 0;
                 Ok(LoginResult::Ok)
             }
-            other => Err(DeviceError::AuthFailed(other)),
+            other => {
+                // 登录失败：记住状态，避免连续重试触发设备端的锁定。
+                self.auth_failed = true;
+                Err(DeviceError::AuthFailed(other))
+            }
         }
     }
 
@@ -264,6 +276,27 @@ impl DeviceClient {
         Err(first_error.unwrap_or(DeviceError::AuthFailed(LoginResult::Failed)))
     }
 
+    /// 确保已有可用会话；自动模式在这里完成接口探测与首次登录。
+    ///
+    /// 登录失败后不再自动重试（设备端连续 5 次失败会锁定 300 秒）。
+    fn ensure_session(&mut self) -> Result<ResolvedMode, DeviceError> {
+        if self.auth_failed {
+            return Err(DeviceError::AuthFailed(LoginResult::Failed));
+        }
+        let mode = match self.detect_mode() {
+            Some(mode) => mode,
+            None => {
+                // 自动模式：先试 reqproc，再试 goform。
+                self.login()?;
+                self.resolved.ok_or(DeviceError::AuthFailed(LoginResult::Failed))?
+            }
+        };
+        if !self.logged_in {
+            self.try_login_mode(mode)?;
+        }
+        Ok(mode)
+    }
+
     fn get_cmd(&self, mode: ResolvedMode, cmd: &str) -> Result<String, DeviceError> {
         let url = format!(
             "{}{}?multi_data=1&cmd={}",
@@ -279,7 +312,7 @@ impl DeviceClient {
         parse_status(&body).map_err(|_| DeviceError::InvalidResponse)
     }
 
-    /// 自动模式下按顺序探测：先 A（reqproc）失败再试 B（goform），成功后记住模式。
+    /// 当前使用的接口模式；自动模式尚未探测时返回 None。
     fn detect_mode(&mut self) -> Option<ResolvedMode> {
         if let Some(mode) = self.resolved {
             return Some(mode);
@@ -293,23 +326,14 @@ impl DeviceClient {
                 self.resolved = Some(ResolvedMode::Goform);
                 Some(ResolvedMode::Goform)
             }
-            ApiMode::Auto => {
-                for candidate in [ResolvedMode::Reqproc, ResolvedMode::Goform] {
-                    if self.try_login_mode(candidate).is_ok() {
-                        return Some(candidate);
-                    }
-                }
-                None
-            }
+            // 自动模式需要先真正登录一次才能确定接口；由 `login()` 负责探测。
+            ApiMode::Auto => None,
         }
     }
 
     /// 单次核心轮询：会话过期时最多自动重登 2 次，登录失败立即停止（防 5 次锁定）。
     pub fn poll_once(&mut self) -> Result<Status, DeviceError> {
-        let Some(mode) = self.detect_mode() else {
-            // 自动模式 A/B 均登录失败：不再重试
-            return Err(DeviceError::AuthFailed(LoginResult::Failed));
-        };
+        let mode = self.ensure_session()?;
 
         let mut relogins = 0u32;
         loop {
@@ -337,7 +361,7 @@ impl DeviceClient {
     /// 仅在折叠区展开时调用：SSID / WiFi 密码 / CPU / 运存 / 频段 / QCI / 二维码。
     pub fn fetch_details(&mut self) -> Details {
         let mut out = Details::default();
-        let Some(mode) = self.detect_mode() else {
+        let Ok(mode) = self.ensure_session() else {
             return out;
         };
 
@@ -427,8 +451,16 @@ impl DeviceClient {
         out
     }
 
-    /// AT 桥地址：把主地址的端口换成 9090（无端口时追加）。
+    /// 显式指定 AT 桥地址（默认按主地址推导 :9090）。
+    pub fn set_at_base(&mut self, at_base: impl Into<String>) {
+        self.at_base_override = Some(at_base.into().trim_end_matches('/').to_string());
+    }
+
+    /// AT 桥地址：优先使用显式设置，否则把主地址的端口换成 9090（无端口时追加）。
     fn at_base(&self) -> String {
+        if let Some(at_base) = &self.at_base_override {
+            return at_base.clone();
+        }
         let base = self.base.trim_end_matches('/');
         // 只在最后一个 '/' 之后查找 ':'，避免把 "http://" 中的冒号当成端口。
         let (scheme, rest) = match base.split_once("://") {

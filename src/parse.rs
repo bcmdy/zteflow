@@ -353,9 +353,7 @@ pub fn parse_qci(text: &str) -> Option<u32> {
         if raw.is_empty() {
             continue;
         }
-        let allowed = |c: char| {
-            c.is_ascii_digit() || matches!(c, '-' | '"' | '\'' | ',' | ' ')
-        };
+        let allowed = |c: char| c.is_ascii_digit() || matches!(c, '-' | '"' | '\'' | ',' | ' ');
         if !raw.chars().all(allowed) {
             continue;
         }

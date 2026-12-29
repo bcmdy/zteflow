@@ -12,6 +12,7 @@ use zteflow::parse::{LoginResult, SessionState};
 
 struct MockServer {
     base: String,
+    at_base: String,
     logins: Arc<AtomicUsize>,
     core_gets: Arc<AtomicUsize>,
     details_gets: Arc<AtomicUsize>,
@@ -23,12 +24,8 @@ impl MockServer {
     fn start(mode: &'static str, expire_first_core: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().unwrap().port();
-        let at_port = {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind at port");
-            let p = l.local_addr().unwrap().port();
-            drop(l);
-            p
-        };
+        let at_listener = TcpListener::bind("127.0.0.1:0").expect("bind at port");
+        let at_port = at_listener.local_addr().unwrap().port();
         let logins = Arc::new(AtomicUsize::new(0));
         let core_gets = Arc::new(AtomicUsize::new(0));
         let details_gets = Arc::new(AtomicUsize::new(0));
@@ -43,13 +40,13 @@ impl MockServer {
         let handle = thread::spawn(move || {
             serve(l2, mode, expire_first_core, logins2, core2, details2, stop2);
         });
-        let at_listener = TcpListener::bind(format!("127.0.0.1:{at_port}")).unwrap();
         let stop_at = stop.clone();
         thread::spawn(move || {
             serve_at(at_listener, stop_at);
         });
         Self {
             base: format!("http://127.0.0.1:{port}"),
+            at_base: format!("http://127.0.0.1:{at_port}"),
             logins,
             core_gets,
             details_gets,
@@ -298,6 +295,7 @@ fn failed_login_does_not_loop() {
 fn details_are_fetched_on_demand() {
     let server = MockServer::start("reqproc", false);
     let mut client = DeviceClient::new(&server.base, "1234", ApiMode::Reqproc);
+    client.set_at_base(&server.at_base);
     assert_eq!(server.details_gets.load(Ordering::SeqCst), 0);
     let details = client.fetch_details();
     assert_eq!(details.ssid, "MyWiFi_5G");
