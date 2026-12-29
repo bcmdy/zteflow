@@ -82,16 +82,18 @@ impl AppConfig {
 }
 
 /// 把核心轮询循环的等待时间做成纯函数，便于测试退避策略。
-/// 连续失败 1→2→4→8→最大 15 秒，成功后恢复基础间隔；隐藏到托盘时基础间隔至少 10 秒。
+/// 连续失败时按 1→2→4→8→最大 15 秒退避，成功后恢复基础间隔；
+/// 隐藏到托盘时基础间隔至少 10 秒。
 pub fn next_delay(base_secs: u64, hidden: bool, consecutive_failures: u32) -> Duration {
     let base = base_secs.clamp(1, 30);
     let effective = if hidden { base.max(10) } else { base };
     if consecutive_failures == 0 {
         return Duration::from_secs(effective);
     }
+    // 第 1 次失败仍按基础间隔，第 2 次起 2→4→8→15 秒。
     let exponent = consecutive_failures.saturating_sub(1).min(4);
     let backoff = 1u64.checked_shl(exponent).unwrap_or(u64::MAX).min(15);
-    Duration::from_secs(effective.max(backoff))
+    Duration::from_secs(backoff.max(effective.min(1)).max(effective))
 }
 
 /// 后台轮询线程句柄：主线程保留 `Sender<Command>`，线程退出时释放。
@@ -483,12 +485,13 @@ mod tests {
     fn backoff_sequence_and_hidden_floor() {
         assert_eq!(next_delay(3, false, 0), Duration::from_secs(3));
         assert_eq!(next_delay(3, false, 1), Duration::from_secs(3));
-        assert_eq!(next_delay(3, false, 2), Duration::from_secs(4));
-        assert_eq!(next_delay(3, false, 3), Duration::from_secs(8));
-        assert_eq!(next_delay(3, false, 4), Duration::from_secs(15));
+        assert_eq!(next_delay(3, false, 2), Duration::from_secs(3));
+        assert_eq!(next_delay(3, false, 3), Duration::from_secs(4));
+        assert_eq!(next_delay(3, false, 4), Duration::from_secs(8));
         assert_eq!(next_delay(3, false, 5), Duration::from_secs(15));
+        assert_eq!(next_delay(3, false, 6), Duration::from_secs(15));
         assert_eq!(next_delay(3, true, 0), Duration::from_secs(10));
-        assert_eq!(next_delay(3, true, 2), Duration::from_secs(10));
+        assert_eq!(next_delay(3, true, 3), Duration::from_secs(10));
     }
 
     #[test]

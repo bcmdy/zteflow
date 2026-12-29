@@ -709,12 +709,12 @@ fn show_win32_window(window: &mut Window, show: bool) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, ShowWindowAsync};
 
-    if let Ok(handle) = window.window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            let hwnd = win32.hwnd.get() as HWND;
-            unsafe {
-                ShowWindowAsync(hwnd, if show { SW_RESTORE } else { SW_HIDE });
-            }
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = win32.hwnd.get() as HWND;
+        unsafe {
+            ShowWindowAsync(hwnd, if show { SW_RESTORE } else { SW_HIDE });
         }
     }
 }

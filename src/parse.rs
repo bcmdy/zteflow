@@ -310,12 +310,13 @@ pub fn parse_cell(body: &str) -> CellInfo {
 }
 
 /// 按 `f32_home.js` 的 `parseQos` 逻辑从 AT 响应中提取 QCI。
+///
+/// 支持多种设备返回格式：
+/// - `+CGEQOS: 1,9,0,0,100000,100000`（逗号分隔，QCI 为第 2 个数字）
+/// - `+CGEQOSRDP: 9` / `+ZQCI: 9`（单值）
+/// - `QCI=9`（键值形式）
 pub fn parse_qci(text: &str) -> Option<u32> {
-    let t = text.trim();
-    if t.is_empty() || t.to_ascii_lowercase().starts_with("error") {
-        return None;
-    }
-    for line in t.lines() {
+    for line in text.lines() {
         let ln = line.trim();
         if ln.is_empty() || ln.eq_ignore_ascii_case("ok") {
             continue;
@@ -328,18 +329,34 @@ pub fn parse_qci(text: &str) -> Option<u32> {
         {
             continue;
         }
+
+        // `QCI=9` / `QCI: 9`
+        if let Some(pos) = upper.find("QCI") {
+            let tail = &ln[pos + 3..];
+            let digits: String = tail
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take(3)
+                .collect();
+            if let Ok(value) = digits.parse::<u32>()
+                && (1..=255).contains(&value)
+            {
+                return Some(value);
+            }
+        }
+
+        // `+CGEQOS: 1,9,...` —— 去掉 `+CMD:` 前缀
         let raw = match ln.find(':') {
-            Some(pos) if ln[..pos].starts_with('+') => &ln[pos + 1..],
+            Some(pos) if ln[..pos].starts_with('+') => ln[pos + 1..].trim(),
             _ => ln,
         };
-        if !raw.chars().all(|c| {
-            c.is_ascii_digit()
-                || c == '-'
-                || c == '"'
-                || c == '\''
-                || c == ','
-                || c.is_ascii_whitespace()
-        }) {
+        if raw.is_empty() {
+            continue;
+        }
+        let allowed = |c: char| {
+            c.is_ascii_digit() || matches!(c, '-' | '"' | '\'' | ',' | ' ')
+        };
+        if !raw.chars().all(allowed) {
             continue;
         }
         let nums: Vec<Option<i32>> = raw
@@ -347,20 +364,20 @@ pub fn parse_qci(text: &str) -> Option<u32> {
             .split(',')
             .map(|v| v.trim().parse::<i32>().ok())
             .collect();
-        if nums.len() >= 2 && matches!(nums[1], Some(n) if (1..=255).contains(&n)) {
-            return Some(nums[1].unwrap() as u32);
+        if nums.len() >= 2
+            && let Some(qci) = nums[1]
+            && (1..=255).contains(&qci)
+        {
+            return Some(qci as u32);
+        }
+        if nums.len() == 1
+            && let Some(qci) = nums[0]
+            && (1..=255).contains(&qci)
+        {
+            return Some(qci as u32);
         }
     }
-    // 兜底：形如 QCI: 9 / QCI=9
-    let upper = t.to_ascii_uppercase();
-    let pos = upper.find("QCI")? + 3;
-    let rest = t[pos..]
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take(3)
-        .collect::<String>();
-    let n = rest.parse::<u32>().ok()?;
-    ((1..=255).contains(&n)).then_some(n)
+    None
 }
 
 pub const QOS_AT_COMMANDS: [&str; 5] = [

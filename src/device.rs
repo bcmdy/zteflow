@@ -427,13 +427,19 @@ impl DeviceClient {
         out
     }
 
+    /// AT 桥地址：把主地址的端口换成 9090（无端口时追加）。
     fn at_base(&self) -> String {
-        // 将主地址的端口替换为 9090；无显式端口时追加 :9090
-        match self.base.rsplit_once(':') {
-            Some((host, _port)) if !host.ends_with(']') && !host.contains('/') => {
-                format!("{host}:9090")
+        let base = self.base.trim_end_matches('/');
+        // 只在最后一个 '/' 之后查找 ':'，避免把 "http://" 中的冒号当成端口。
+        let (scheme, rest) = match base.split_once("://") {
+            Some((scheme, rest)) => (format!("{scheme}://"), rest),
+            None => (String::new(), base),
+        };
+        match rest.rsplit_once(':') {
+            Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                format!("{scheme}{host}:9090")
             }
-            _ => format!("{}:9090", self.base),
+            _ => format!("{scheme}{rest}:9090"),
         }
     }
 }
