@@ -257,7 +257,11 @@ impl ZteFlowApp {
         }
     }
 
-    fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let address = self.field_address.clone();
         let password = self.field_password.clone();
         let interval = self.field_interval.clone();
@@ -325,10 +329,13 @@ impl ZteFlowApp {
                         cx.notify();
                     }))
                     .child(input_box(&masked, active == SettingsField::Password))
-                    .child(button("显示/隐藏", cx.listener(|this, _, _, cx| {
-                        this.state.show_password = !this.state.show_password;
-                        cx.notify();
-                    }))),
+                    .child(button(
+                        "显示/隐藏",
+                        cx.listener(|this, _, _, cx| {
+                            this.state.show_password = !this.state.show_password;
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(label("轮询间隔（1–30 秒，默认 3）"))
             .child(
@@ -349,21 +356,36 @@ impl ZteFlowApp {
                 div()
                     .flex()
                     .gap_2()
-                    .child(mode_button("自动", ApiMode::Auto, mode, cx.listener(|this, _, _, cx| {
-                        this.field_mode = ApiMode::Auto;
-                        this.active_field = SettingsField::Mode;
-                        cx.notify();
-                    })))
-                    .child(mode_button("reqproc", ApiMode::Reqproc, mode, cx.listener(|this, _, _, cx| {
-                        this.field_mode = ApiMode::Reqproc;
-                        this.active_field = SettingsField::Mode;
-                        cx.notify();
-                    })))
-                    .child(mode_button("goform", ApiMode::Goform, mode, cx.listener(|this, _, _, cx| {
-                        this.field_mode = ApiMode::Goform;
-                        this.active_field = SettingsField::Mode;
-                        cx.notify();
-                    }))),
+                    .child(mode_button(
+                        "自动",
+                        ApiMode::Auto,
+                        mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.field_mode = ApiMode::Auto;
+                            this.active_field = SettingsField::Mode;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(mode_button(
+                        "reqproc",
+                        ApiMode::Reqproc,
+                        mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.field_mode = ApiMode::Reqproc;
+                            this.active_field = SettingsField::Mode;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(mode_button(
+                        "goform",
+                        ApiMode::Goform,
+                        mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.field_mode = ApiMode::Goform;
+                            this.active_field = SettingsField::Mode;
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -371,14 +393,20 @@ impl ZteFlowApp {
                     .gap_2()
                     .justify_end()
                     .mt_2()
-                    .child(button("保存", cx.listener(|this, _, window, cx| {
-                        this.apply_settings(window, cx);
-                    })))
-                    .child(button("取消", cx.listener(|this, _, window, cx| {
-                        this.state.settings_open = false;
-                        window.blur(cx);
-                        cx.notify();
-                    }))),
+                    .child(button(
+                        "保存",
+                        cx.listener(|this, _, window, cx| {
+                            this.apply_settings(window, cx);
+                        }),
+                    ))
+                    .child(button(
+                        "取消",
+                        cx.listener(|this, _, window, cx| {
+                            this.state.settings_open = false;
+                            window.blur(cx);
+                            cx.notify();
+                        }),
+                    )),
             )
     }
 }
@@ -433,13 +461,19 @@ impl Render for ZteFlowApp {
                         div()
                             .flex()
                             .gap_2()
-                            .child(button("刷新", cx.listener(|this, _, _, cx| {
-                                this.command(Command::RefreshNow);
-                                cx.notify();
-                            })))
-                            .child(button("设置", cx.listener(|this, _, window, cx| {
-                                this.open_settings(window, cx);
-                            }))),
+                            .child(button(
+                                "刷新",
+                                cx.listener(|this, _, _, cx| {
+                                    this.command(Command::RefreshNow);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button(
+                                "设置",
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx);
+                                }),
+                            )),
                     ),
             );
 
@@ -557,7 +591,8 @@ impl Render for ZteFlowApp {
                                 .child(button(
                                     if show_pwd { "隐藏" } else { "显示" },
                                     cx.listener(|this, _, _, cx| {
-                                        this.state.show_wifi_password = !this.state.show_wifi_password;
+                                        this.state.show_wifi_password =
+                                            !this.state.show_wifi_password;
                                         cx.notify();
                                     }),
                                 )),
@@ -571,13 +606,9 @@ impl Render for ZteFlowApp {
                         .child(img(ImageSource::Render(image)).size(px(128.0))),
                 );
             } else {
-                col = col.child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .child(label("二维码"))
-                        .child(format!("{}/pic/qrcode_ssid_wifikey.png", self.state.config.base)),
-                );
+                col = col.child(div().flex().justify_between().child(label("二维码")).child(
+                    format!("{}/pic/qrcode_ssid_wifikey.png", self.state.config.base),
+                ));
             }
         }
 
@@ -593,9 +624,12 @@ impl Render for ZteFlowApp {
                     self.state.config.interval_secs,
                     self.state.config.mode.as_str()
                 ))
-                .child(button("隐藏到托盘", cx.listener(|this, _, window, cx| {
-                    this.hide_to_tray(window, cx);
-                }))),
+                .child(button(
+                    "隐藏到托盘",
+                    cx.listener(|this, _, window, cx| {
+                        this.hide_to_tray(window, cx);
+                    }),
+                )),
         );
 
         if self.state.settings_open {

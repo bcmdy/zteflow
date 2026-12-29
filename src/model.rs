@@ -1,14 +1,14 @@
 //! 状态结构、后台轮询线程、channel 与折叠区开关。
 //! 后台线程只做阻塞式 ureq 请求；UI 线程通过定时器读取 channel 并 `cx.notify()`。
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::chart::{RingBuffer, Sample};
 use crate::device::{
-    ApiMode, DEFAULT_BASE, DEFAULT_INTERVAL_SECS, DeviceClient, DeviceError, Details,
+    ApiMode, DEFAULT_BASE, DEFAULT_INTERVAL_SECS, Details, DeviceClient, DeviceError,
 };
 use crate::parse::{SessionState, Status, format_bytes, format_duration, format_rate};
 
@@ -152,7 +152,12 @@ struct Poller {
 }
 
 impl Poller {
-    fn new(config: AppConfig, core_tx: Sender<CoreUpdate>, detail_tx: Sender<DetailUpdate>, stop: Arc<AtomicBool>) -> Self {
+    fn new(
+        config: AppConfig,
+        core_tx: Sender<CoreUpdate>,
+        detail_tx: Sender<DetailUpdate>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
         let config = config.normalized();
         let client = DeviceClient::new(&config.base, &config.password, config.mode);
         Self {
@@ -174,7 +179,12 @@ impl Poller {
     fn apply(&mut self, command: Command) -> bool {
         match command {
             Command::Stop => return true,
-            Command::SetConfig { base, password, mode, interval_secs } => {
+            Command::SetConfig {
+                base,
+                password,
+                mode,
+                interval_secs,
+            } => {
                 self.config = AppConfig {
                     base,
                     password,
@@ -182,7 +192,8 @@ impl Poller {
                     interval_secs,
                 }
                 .normalized();
-                self.client = DeviceClient::new(&self.config.base, &self.config.password, self.config.mode);
+                self.client =
+                    DeviceClient::new(&self.config.base, &self.config.password, self.config.mode);
                 self.need_login = true;
                 self.force_refresh = true;
             }
@@ -441,7 +452,11 @@ impl AppState {
                 (
                     "本月流量",
                     match &s.limit {
-                        Some(limit) => format!("{} ({:.0}%)", format_bytes(s.monthly_total()), limit.percent),
+                        Some(limit) => format!(
+                            "{} ({:.0}%)",
+                            format_bytes(s.monthly_total()),
+                            limit.percent
+                        ),
                         None => format_bytes(s.monthly_total()),
                     },
                 ),

@@ -103,7 +103,10 @@ pub struct QoS {
 /// 空字符串、null、非法数字一律按 0 处理。
 pub fn field_u64(value: Option<&Value>) -> u64 {
     match value {
-        Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f.max(0.0) as u64)).unwrap_or(0),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().map(|f| f.max(0.0) as u64))
+            .unwrap_or(0),
         Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0).max(0.0) as u64,
         _ => 0,
     }
@@ -114,7 +117,11 @@ fn field_f64(value: Option<&Value>) -> Option<f64> {
         Some(Value::Number(n)) => n.as_f64(),
         Some(Value::String(s)) => {
             let t = s.trim();
-            if t.is_empty() { None } else { t.parse::<f64>().ok() }
+            if t.is_empty() {
+                None
+            } else {
+                t.parse::<f64>().ok()
+            }
         }
         _ => None,
     }
@@ -178,7 +185,10 @@ pub fn parse_limit(obj: &Value) -> Option<VolumeLimit> {
     let raw_size = owned_field_str(obj, "data_volume_limit_size");
     let total = if unit == "data" {
         let mut it = raw_size.split('_');
-        let num = it.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let num = it
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
         let mult = it
             .next()
             .map(|s| match s.trim().to_ascii_lowercase().as_str() {
@@ -198,7 +208,11 @@ pub fn parse_limit(obj: &Value) -> Option<VolumeLimit> {
     let used = field_u64(obj.get("monthly_tx_bytes"))
         .saturating_add(field_u64(obj.get("monthly_rx_bytes")));
     let percent = (used as f64 / total as f64) * 100.0;
-    Some(VolumeLimit { used, total, percent })
+    Some(VolumeLimit {
+        used,
+        total,
+        percent,
+    })
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -318,10 +332,14 @@ pub fn parse_qci(text: &str) -> Option<u32> {
             Some(pos) if ln[..pos].starts_with('+') => &ln[pos + 1..],
             _ => ln,
         };
-        if !raw
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '-' || c == '"' || c == '\'' || c == ',' || c.is_ascii_whitespace())
-        {
+        if !raw.chars().all(|c| {
+            c.is_ascii_digit()
+                || c == '-'
+                || c == '"'
+                || c == '\''
+                || c == ','
+                || c.is_ascii_whitespace()
+        }) {
             continue;
         }
         let nums: Vec<Option<i32>> = raw
@@ -336,7 +354,11 @@ pub fn parse_qci(text: &str) -> Option<u32> {
     // 兜底：形如 QCI: 9 / QCI=9
     let upper = t.to_ascii_uppercase();
     let pos = upper.find("QCI")? + 3;
-    let rest = t[pos..].chars().skip_while(|c| !c.is_ascii_digit()).take(3).collect::<String>();
+    let rest = t[pos..]
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take(3)
+        .collect::<String>();
     let n = rest.parse::<u32>().ok()?;
     ((1..=255).contains(&n)).then_some(n)
 }
@@ -353,7 +375,10 @@ pub const QOS_AT_COMMANDS: [&str; 5] = [
 pub fn parse_wifi_password(obj: &Value) -> Option<String> {
     if let Some(encoded) = obj.get("WPAPSK1_encode").and_then(Value::as_str) {
         if !encoded.trim().is_empty() {
-            return BASE64.decode(encoded.trim()).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+            return BASE64
+                .decode(encoded.trim())
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
         }
     }
     obj.get("WPAPSK1")
@@ -440,7 +465,10 @@ mod tests {
         // 两种模式只是 URL 不同，返回 JSON 结构完全一致
         let reqproc_response = sample();
         let goform_response = sample();
-        assert_eq!(parse_status(reqproc_response), parse_status(goform_response));
+        assert_eq!(
+            parse_status(reqproc_response),
+            parse_status(goform_response)
+        );
     }
 
     #[test]
@@ -448,7 +476,10 @@ mod tests {
         assert_eq!(parse_login_result(r#"{"result":"0"}"#), LoginResult::Ok);
         assert_eq!(parse_login_result(r#"{"result":"4"}"#), LoginResult::Ok);
         assert_eq!(parse_login_result(r#"{"result":"5"}"#), LoginResult::Locked);
-        assert_eq!(parse_login_result(r#"{"result":"3"}"#), LoginResult::BadPassword);
+        assert_eq!(
+            parse_login_result(r#"{"result":"3"}"#),
+            LoginResult::BadPassword
+        );
         assert_eq!(parse_login_result(r#"{"result":"1"}"#), LoginResult::Failed);
         assert_eq!(parse_login_result(""), LoginResult::Failed);
     }

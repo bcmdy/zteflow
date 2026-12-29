@@ -9,7 +9,7 @@ use serde_json::Value;
 use ureq::Agent;
 
 use crate::parse::{
-    CORE_FIELDS, CellInfo, LoginResult, QoS, QOS_AT_COMMANDS, SessionState, Status, SysStat,
+    CORE_FIELDS, CellInfo, LoginResult, QOS_AT_COMMANDS, QoS, SessionState, Status, SysStat,
     format_percent, is_logged_in, parse_cell, parse_login_result, parse_qci, parse_status,
     parse_sysstat, parse_wifi_password,
 };
@@ -191,7 +191,10 @@ impl DeviceClient {
             return Err(DeviceError::SessionExpired);
         }
         if !res.status().is_success() {
-            return Err(DeviceError::Network(format!("HTTP {}", res.status().as_u16())));
+            return Err(DeviceError::Network(format!(
+                "HTTP {}",
+                res.status().as_u16()
+            )));
         }
         let mut buf = Vec::new();
         res.body_mut()
@@ -212,7 +215,10 @@ impl DeviceClient {
             return Err(DeviceError::SessionExpired);
         }
         if !res.status().is_success() {
-            return Err(DeviceError::Network(format!("HTTP {}", res.status().as_u16())));
+            return Err(DeviceError::Network(format!(
+                "HTTP {}",
+                res.status().as_u16()
+            )));
         }
         let mut buf = Vec::new();
         res.body_mut()
@@ -393,7 +399,6 @@ pub fn alert_percent(body: &str) -> Option<u64> {
     (p > 0).then_some(p)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,7 +408,10 @@ mod tests {
         let reqproc = DeviceClient::new(DEFAULT_BASE, "1234", ApiMode::Reqproc);
         assert_eq!(
             reqproc.login_body(ResolvedMode::Reqproc),
-            format!("isTest=false&goformId=LOGIN&password={}", BASE64.encode("1234"))
+            format!(
+                "isTest=false&goformId=LOGIN&password={}",
+                BASE64.encode("1234")
+            )
         );
         let goform = DeviceClient::new(DEFAULT_BASE, "1234", ApiMode::Goform);
         assert_eq!(
@@ -418,7 +426,10 @@ mod tests {
     #[test]
     fn percent_encode_special_chars() {
         assert_eq!(percent_encode("AT+CGEQOSRDP=1"), "AT%2BCGEQOSRDP%3D1");
-        assert_eq!(percent_encode("isTest=false&goformId=LOGIN"), "isTest%3Dfalse%26goformId%3DLOGIN");
+        assert_eq!(
+            percent_encode("isTest=false&goformId=LOGIN"),
+            "isTest%3Dfalse%26goformId%3DLOGIN"
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use zteflow::device::{ApiMode, DeviceClient, DeviceError};
@@ -165,7 +165,11 @@ fn serve(
         if is_post && path == login_path && body.contains("goformId=LOGIN") {
             logins.fetch_add(1, Ordering::SeqCst);
             respond(&mut stream, r#"{"result":"0"}"#);
-        } else if !is_post && path == get_path && body.is_empty() && request_line.contains("multi_data=1") {
+        } else if !is_post
+            && path == get_path
+            && body.is_empty()
+            && request_line.contains("multi_data=1")
+        {
             let count = core_gets.fetch_add(1, Ordering::SeqCst);
             if expire_first_core && count == 0 {
                 respond(&mut stream, &core_json(""));
@@ -282,7 +286,10 @@ fn failed_login_does_not_loop() {
     };
     let mut client = DeviceClient::new(&bad.base, "wrong", ApiMode::Reqproc);
     let result = client.login();
-    assert!(matches!(result, Err(DeviceError::AuthFailed(LoginResult::Failed))));
+    assert!(matches!(
+        result,
+        Err(DeviceError::AuthFailed(LoginResult::Failed))
+    ));
     assert_eq!(bad.logins.load(Ordering::SeqCst), 1);
     let poll = client.poll_once();
     assert!(poll.is_err());

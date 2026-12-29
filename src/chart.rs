@@ -57,11 +57,7 @@ impl RingBuffer {
 
     /// 按时间先后返回已保存的采样点。
     pub fn ordered(&self) -> impl Iterator<Item = Sample> + '_ {
-        let start = if self.len == CAPACITY {
-            self.head
-        } else {
-            0
-        };
+        let start = if self.len == CAPACITY { self.head } else { 0 };
         (0..self.len).filter_map(move |i| self.data[(start + i) % CAPACITY])
     }
 
@@ -81,7 +77,11 @@ pub fn line_points(
     samples: &[Sample],
     capacity: usize,
     max_rate: u64,
-) -> (Vec<gpui::Point<Pixels>>, Vec<gpui::Point<Pixels>>, Vec<gpui::Point<Pixels>>) {
+) -> (
+    Vec<gpui::Point<Pixels>>,
+    Vec<gpui::Point<Pixels>>,
+    Vec<gpui::Point<Pixels>>,
+) {
     let inset = px(4.0);
     let origin = bounds.origin + point(inset, inset);
     let width = (bounds.size.width - inset * 2).max(Pixels::ZERO);
@@ -109,11 +109,7 @@ pub fn line_points(
     (tx_points, rx_points, grid)
 }
 
-fn paint_series(
-    window: &mut Window,
-    points: &[gpui::Point<Pixels>],
-    color: gpui::Hsla,
-) {
+fn paint_series(window: &mut Window, points: &[gpui::Point<Pixels>], color: gpui::Hsla) {
     if points.len() < 2 {
         return;
     }
@@ -136,8 +132,7 @@ pub fn rate_chart(buffer: RingBuffer) -> impl Element {
         move |bounds, buffer, window, _| {
             let samples: Vec<Sample> = buffer.ordered().collect();
             let max_rate = buffer.max_rate();
-            let (tx_points, rx_points, grid) =
-                line_points(bounds, &samples, CAPACITY, max_rate);
+            let (tx_points, rx_points, grid) = line_points(bounds, &samples, CAPACITY, max_rate);
 
             for pair in grid.chunks_exact(2) {
                 let mut builder = PathBuilder::stroke(px(1.0));
