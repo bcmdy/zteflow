@@ -11,11 +11,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   linux:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -37,137 +38,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        id: fmt
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo fmt --all -- --check 2>&1 | tee fmt.log
-          echo "${PIPESTATUS[0]}" > fmt.exit
-          exit 0
-
-      - name: Apply rustfmt
-        if: always()
-        shell: bash
-        run: cargo fmt --all
-
-      - name: Upload rustfmt-formatted sources
-        if: always()
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A src tests
-          git commit -m "ci: rustfmt formatted sources" || true
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci/linux-diagnostics
+        run: cargo fmt --all -- --check
 
       - name: Clippy
-        id: clippy
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
-          echo "${PIPESTATUS[0]}" > clippy.exit
-          exit 0
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
-        id: tests
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo test --all-targets 2>&1 | tee test.log
-          echo "${PIPESTATUS[0]}" > test.exit
-          exit 0
+        run: cargo test --all-targets
 
       - name: Release build
-        id: build
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo build --release 2>&1 | tee build.log
-          echo "${PIPESTATUS[0]}" > build.exit
-          exit 0
-
-      - name: Publish diagnostics branch
-        if: always()
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p ci-diagnostics
-          {
-            echo "# exit codes"
-            echo "fmt=$(cat fmt.exit 2>/dev/null || echo skipped) clippy=$(cat clippy.exit 2>/dev/null || echo skipped) test=$(cat test.exit 2>/dev/null || echo skipped) build=$(cat build.exit 2>/dev/null || echo skipped)"
-            for f in fmt clippy test build; do
-              echo
-              echo "===== $f ====="
-              cat "$f.log" 2>/dev/null || echo "(no $f.log)"
-            done
-            echo
-            echo "===== release dir ====="
-            ls -l target/release 2>/dev/null || echo "(no target/release)"
-          } > ci-diagnostics/linux.txt
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A src tests ci-diagnostics
-          git commit -m "ci: linux diagnostics + rustfmt" || true
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci/linux-diagnostics
-
-      - name: Job summary
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "## ZteFlow CI (linux)"
-            echo
-            echo "| step | exit |"
-            echo "| --- | --- |"
-            echo "| fmt | $(cat fmt.exit 2>/dev/null || echo skipped) |"
-            echo "| clippy | $(cat clippy.exit 2>/dev/null || echo skipped) |"
-            echo "| test | $(cat test.exit 2>/dev/null || echo skipped) |"
-            echo "| build | $(cat build.exit 2>/dev/null || echo skipped) |"
-            echo
-            echo "### fmt diff"
-            echo '```'
-            head -c 4000 fmt.log 2>/dev/null || echo "(no fmt.log)"
-            echo '```'
-            echo
-            echo "### clippy"
-            echo '```'
-            head -c 4000 clippy.log 2>/dev/null || echo "(no clippy.log)"
-            echo '```'
-            echo
-            echo "### test"
-            echo '```'
-            head -c 4000 test.log 2>/dev/null || echo "(no test.log)"
-            echo '```'
-            echo
-            echo "### build"
-            echo '```'
-            head -c 4000 build.log 2>/dev/null || echo "(no build.log)"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Fail on errors
-        shell: bash
-        run: |
-          status=0
-          for f in fmt clippy test build; do
-            code=$(cat "$f.exit" 2>/dev/null || echo 1)
-            if [ "$code" != "0" ]; then
-              echo "::error title=$f::exit code $code"
-              status=1
-            fi
-          done
-          exit $status
+        run: cargo build --release
 
       - name: Upload artifact
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: zteflow-linux
@@ -176,8 +58,6 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -189,120 +69,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        id: fmt
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo fmt --all -- --check 2>&1 | tee fmt.log
-          echo "${PIPESTATUS[0]}" > fmt.exit
-          exit 0
+        run: cargo fmt --all -- --check
 
       - name: Clippy
-        id: clippy
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
-          echo "${PIPESTATUS[0]}" > clippy.exit
-          exit 0
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
-        id: tests
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo test --all-targets 2>&1 | tee test.log
-          echo "${PIPESTATUS[0]}" > test.exit
-          exit 0
+        run: cargo test --all-targets
 
       - name: Release build
-        id: build
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          cargo build --release 2>&1 | tee build.log
-          echo "${PIPESTATUS[0]}" > build.exit
-          exit 0
-
-      - name: Publish diagnostics branch
-        if: always()
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p ci-diagnostics
-          {
-            echo "# exit codes"
-            echo "fmt=$(cat fmt.exit 2>/dev/null || echo skipped) clippy=$(cat clippy.exit 2>/dev/null || echo skipped) test=$(cat test.exit 2>/dev/null || echo skipped) build=$(cat build.exit 2>/dev/null || echo skipped)"
-            for f in fmt clippy test build; do
-              echo
-              echo "===== $f ====="
-              cat "$f.log" 2>/dev/null || echo "(no $f.log)"
-            done
-            echo
-            echo "===== release dir ====="
-            ls -l target/release 2>/dev/null || echo "(no target/release)"
-          } > ci-diagnostics/windows.txt
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A ci-diagnostics
-          git commit -m "ci: windows diagnostics" || true
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci/windows-diagnostics
-
-      - name: Job summary
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "## ZteFlow CI (windows)"
-            echo
-            echo "| step | exit |"
-            echo "| --- | --- |"
-            echo "| fmt | $(cat fmt.exit 2>/dev/null || echo skipped) |"
-            echo "| clippy | $(cat clippy.exit 2>/dev/null || echo skipped) |"
-            echo "| test | $(cat test.exit 2>/dev/null || echo skipped) |"
-            echo "| build | $(cat build.exit 2>/dev/null || echo skipped) |"
-            echo
-            echo "### fmt diff"
-            echo '```'
-            head -c 4000 fmt.log 2>/dev/null || echo "(no fmt.log)"
-            echo '```'
-            echo
-            echo "### clippy"
-            echo '```'
-            head -c 4000 clippy.log 2>/dev/null || echo "(no clippy.log)"
-            echo '```'
-            echo
-            echo "### test"
-            echo '```'
-            head -c 4000 test.log 2>/dev/null || echo "(no test.log)"
-            echo '```'
-            echo
-            echo "### build"
-            echo '```'
-            head -c 4000 build.log 2>/dev/null || echo "(no build.log)"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Fail on errors
-        shell: bash
-        run: |
-          status=0
-          for f in fmt clippy test build; do
-            code=$(cat "$f.exit" 2>/dev/null || echo 1)
-            if [ "$code" != "0" ]; then
-              echo "::error title=$f::exit code $code"
-              status=1
-            fi
-          done
-          exit $status
+        run: cargo build --release
 
       - name: Upload artifact
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: zteflow-windows
