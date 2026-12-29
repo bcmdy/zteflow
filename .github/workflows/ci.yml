@@ -52,15 +52,6 @@ jobs:
       - name: Fail on format
         if: env.FMT_EXIT != '0'
         run: exit 1
-      - name: Collect diagnostics
-        if: failure()
-        shell: bash
-        run: |
-          cargo fmt --all -- --check > fmt.txt 2>&1 || true
-          echo "=== RUSTFMT DIFF (FULL) ==="
-          cat fmt.txt
-          echo "=== LAST FMT LINES ==="
-          tail -n 120 fmt.txt
       - name: Clippy
         id: clippy
         continue-on-error: true
