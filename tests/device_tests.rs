@@ -164,6 +164,8 @@ fn serve(
             && path == get_path
             && body.is_empty()
             && request_line.contains("multi_data=1")
+            && !request_line.contains("cmd=LD")
+            && !request_line.contains("cmd=cr_version")
         {
             let count = core_gets.fetch_add(1, Ordering::SeqCst);
             if expire_first_core && count == 0 {
@@ -171,6 +173,11 @@ fn serve(
             } else {
                 respond(&mut stream, &core_json("ok"));
             }
+        } else if !is_post && request_line.contains("cmd=LD") {
+            // 模拟老固件：不提供盐值
+            respond(&mut stream, r#"{"LD":""}"#);
+        } else if !is_post && request_line.contains("cmd=cr_version") {
+            respond(&mut stream, r#"{"cr_version":"","wa_inner_version":""}"#);
         } else if !is_post && path == "/sysstat.json" {
             details_gets.fetch_add(1, Ordering::SeqCst);
             respond(&mut stream, r#"{"cpu":12,"mem":46}"#);
@@ -315,3 +322,61 @@ fn core_gets_count(server: &MockServer) -> usize {
 }
 
 use zteflow::parse::format_percent;
+
+/// 新固件：登录前先取盐值 LD，密码摘要为 SHA256(SHA256(明文) + LD)。
+#[test]
+fn salted_firmware_uses_sha256_of_password_plus_salt() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+
+    let (l2, stop2, seen2) = (listener.try_clone().unwrap(), stop.clone(), seen.clone());
+    let handle = thread::spawn(move || {
+        for incoming in l2.incoming() {
+            if stop2.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            let Ok(mut stream) = incoming else { break };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let Some((request_line, _head, body)) = read_request(&mut stream) else {
+                continue;
+            };
+            if request_line.starts_with("POST ") {
+                *seen2.lock().unwrap() = body;
+                respond(&mut stream, r#"{"result":"0"}"#);
+            } else if request_line.contains("cmd=LD") {
+                respond(&mut stream, r#"{"LD":"SALT123"}"#);
+            } else {
+                respond(&mut stream, r#"{}"#);
+            }
+        }
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let mut client = DeviceClient::new(&base, "1234", ApiMode::Reqproc);
+    let result = client.login();
+    stop.store(1, Ordering::SeqCst);
+    let _ = TcpStream::connect(base.trim_start_matches("http://"));
+    let _ = handle.join();
+
+    assert!(result.is_ok(), "带盐值固件应登录成功");
+    let body = seen.lock().unwrap().clone();
+    let expected = zteflow::hash::sha256_hex_upper(&format!(
+        "{}{}",
+        zteflow::hash::sha256_hex_upper("1234"),
+        "SALT123"
+    ));
+    assert!(
+        body.contains(&expected),
+        "登录体应包含 SHA256(SHA256(密码)+LD)，实际为 {body}"
+    );
+}
+
+/// 老固件：LD 为空时退回 Base64(明文密码)。
+#[test]
+fn legacy_firmware_uses_plain_base64_password() {
+    let client = DeviceClient::new("http://127.0.0.1:1", "1234", ApiMode::Reqproc);
+    let hash = client.password_hash_for(None);
+    assert_eq!(hash, "MTIzNA==");
+}

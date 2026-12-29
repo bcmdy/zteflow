@@ -273,9 +273,9 @@ impl Poller {
                     self.need_login = false;
                     self.failures = 0;
                 }
-                Err(DeviceError::AuthFailed(_)) => {
+                Err(DeviceError::AuthFailed(result)) => {
                     // 登录失败立即停止自动重登，绝不循环重试（防 5 次锁定）
-                    self.fail("认证失败，请检查密码或稍后重试".to_string());
+                    self.fail(DeviceError::AuthFailed(result).to_string());
                     let delay = next_delay(self.config.interval_secs, self.hidden, self.failures);
                     return self.wait(commands, delay);
                 }
@@ -293,9 +293,9 @@ impl Poller {
                 self.force_refresh = false;
                 let _ = self.core_tx.send(CoreUpdate::Sample(status));
             }
-            Err(DeviceError::AuthFailed(_)) => {
+            Err(DeviceError::AuthFailed(result)) => {
                 self.need_login = false;
-                self.fail("认证失败，已停止自动重登，请检查密码".to_string());
+                self.fail(DeviceError::AuthFailed(result).to_string());
                 let delay = next_delay(self.config.interval_secs, self.hidden, self.failures);
                 return self.wait(commands, delay);
             }

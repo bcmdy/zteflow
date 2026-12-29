@@ -3,6 +3,7 @@
 
 pub mod chart;
 pub mod device;
+pub mod hash;
 pub mod menu;
 pub mod model;
 pub mod parse;

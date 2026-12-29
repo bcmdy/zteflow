@@ -155,6 +155,7 @@ impl SettingsApp {
 
     fn save(&mut self) {
         let _ = self.saved_tx.send(self.current_config());
+        let _ = self.opacity_tx.send(self.opacity);
     }
 
     /// 透明度变化时立即回传，主窗口即时生效。
@@ -494,6 +495,14 @@ impl ZteFlowApp {
     }
 
     fn start_poller(&mut self, cx: &mut Context<Self>) {
+        // 停止旧轮询线程，避免新旧线程同时用旧密码登录触发设备锁定
+        if let Some(runtime) = &self.runtime {
+            runtime
+                .poller
+                .stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = runtime.poller.commands.send(Command::Stop);
+        }
         let config = self.state.config.clone();
         let (core_tx, core_rx) = std::sync::mpsc::channel();
         let (detail_tx, detail_rx) = std::sync::mpsc::channel();

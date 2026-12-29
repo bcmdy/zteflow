@@ -7,11 +7,15 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
 use ureq::Agent;
 
+use crate::hash::{md5_hex_lower, sha256_hex_upper};
 use crate::parse::{
     CORE_FIELDS, CellInfo, LoginResult, QOS_AT_COMMANDS, QoS, SessionState, Status, SysStat,
     field_u64, format_percent, is_logged_in, parse_cell, parse_login_result, parse_qci,
     parse_status, parse_sysstat, parse_wifi_password,
 };
+
+/// `SHA256(Base64(password))` 方案的标记。
+const SCHEME_SHA256_B64: &str = "__sha256_b64__";
 
 pub const DEFAULT_BASE: &str = "http://192.168.0.1";
 pub const DEFAULT_INTERVAL_SECS: u64 = 3;
@@ -75,7 +79,14 @@ impl std::fmt::Display for DeviceError {
         match self {
             DeviceError::Network(msg) => write!(f, "网络错误: {msg}"),
             DeviceError::SessionExpired => write!(f, "会话过期"),
-            DeviceError::AuthFailed(result) => write!(f, "登录失败: {result:?}"),
+            DeviceError::AuthFailed(result) => match result {
+                LoginResult::BadPassword => write!(f, "认证失败：密码错误"),
+                LoginResult::Locked => write!(f, "认证失败：连续错误已触发设备锁定，请稍后再试"),
+                LoginResult::Ok => write!(f, "认证成功"),
+                LoginResult::Failed => {
+                    write!(f, "认证失败：设备未返回有效结果（请检查密码与接口模式）")
+                }
+            },
             DeviceError::InvalidResponse => write!(f, "响应无效"),
         }
     }
@@ -124,6 +135,12 @@ pub struct DeviceClient {
     relogin_count: u32,
     qci_backoff_until: Option<std::time::Instant>,
     qci_cmd: Option<String>,
+    /// 新固件登录盐值（cmd=LD）；None 表示尝试旧协议
+    ld_salt: Option<String>,
+    /// 已确认可用的摘要方案（None = Base64 老协议）
+    hash_scheme: Option<Option<String>>,
+    /// 固件版本哈希：MD5(wa_inner_version + cr_version)，用于 AD token
+    version_hash: Option<String>,
 }
 
 impl DeviceClient {
@@ -151,6 +168,9 @@ impl DeviceClient {
             relogin_count: 0,
             qci_backoff_until: None,
             qci_cmd: None,
+            ld_salt: None,
+            hash_scheme: None,
+            version_hash: None,
         }
     }
 
@@ -162,9 +182,63 @@ impl DeviceClient {
         self.mode
     }
 
+    /// 根据已探测到的固件，计算网页登录表单使用的密码摘要。
+    ///
+    /// 中兴设备至少存在三代登录协议：
+    /// - 老固件：直接 `Base64(明文密码)`；
+    /// - 部分新固件：`SHA256(Base64(明文密码))`（大写十六进制）；
+    /// - 带盐值固件（网页版）：先取 `cmd=LD` 得到盐值，
+    ///   再算 `SHA256(SHA256(明文密码) + LD)`（大写十六进制）。
+    pub fn password_hash(&self) -> String {
+        // `hash_scheme: Option<Option<String>>` —— 外层表示「是否已确认」，内层是盐值。
+        let scheme: Option<String> = match &self.hash_scheme {
+            Some(fixed) => fixed.clone(),
+            None => self.ld_salt.clone(),
+        };
+        self.password_hash_for(scheme.as_deref())
+    }
+
+    /// 按指定方案生成密码摘要。
+    pub fn password_hash_for(&self, salt: Option<&str>) -> String {
+        let b64 = BASE64.encode(self.password.as_bytes());
+        match salt {
+            Some(SCHEME_SHA256_B64) => sha256_hex_upper(&b64),
+            Some(ld) => sha256_hex_upper(&format!("{}{ld}", sha256_hex_upper(&self.password))),
+            None => b64,
+        }
+    }
+
+    /// 探测固件使用的登录摘要方案。
+    ///
+    /// 全部用 GET 完成，**不消耗登录次数** —— 设备连续 5 次登录失败会锁定 300 秒，
+    /// 所以必须先确定方案再登录。
+    fn detect_hash_scheme(&mut self, mode: ResolvedMode) -> Option<String> {
+        // 新版网页登录：先取盐值 LD
+        if let Ok(body) = self.get_cmd(mode, "LD")
+            && let Ok(obj) = serde_json::from_str::<Value>(&body)
+            && let Some(ld) = obj.get("LD").and_then(Value::as_str)
+            && !ld.is_empty()
+        {
+            return Some(ld.to_string());
+        }
+
+        // 部分固件：LD 为空但有版本信息，网页用 SHA256(Base64(密码))
+        if let Ok(body) = self.get_cmd(mode, "cr_version,wa_inner_version")
+            && let Ok(obj) = serde_json::from_str::<Value>(&body)
+        {
+            let has_version =
+                obj.get("cr_version").is_some() || obj.get("wa_inner_version").is_some();
+            if has_version {
+                return Some(SCHEME_SHA256_B64.to_string());
+            }
+        }
+
+        None
+    }
+
     /// 构造登录表单（模式 B 额外带空 `username`，兼容 U15）。
     pub fn login_body(&self, mode: ResolvedMode) -> String {
-        let encoded = BASE64.encode(self.password.as_bytes());
+        let encoded = self.password_hash();
         let mut body = format!("isTest=false&goformId=LOGIN&password={encoded}");
         if mode == ResolvedMode::Goform {
             body.push_str("&username=");
@@ -172,10 +246,46 @@ impl DeviceClient {
         body
     }
 
+    /// 探测网页登录所需的信息：先访问首页初始化 Cookie，再取盐值 `LD` 与版本。
+    fn probe_login_context(&mut self, mode: ResolvedMode) {
+        // 访问首页让设备下发会话 Cookie（ureq 的 cookies 特性自动保存）
+        let _ = self.get_text(&format!("{}/index.html", self.base));
+
+        // 探测固件版本，用于写操作所需的 AD token
+        if let Ok(body) = self.get_cmd(mode, "cr_version,wa_inner_version")
+            && let Ok(obj) = serde_json::from_str::<Value>(&body)
+        {
+            let wa = obj
+                .get("wa_inner_version")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cr = obj.get("cr_version").and_then(Value::as_str).unwrap_or("");
+            if !wa.is_empty() || !cr.is_empty() {
+                self.version_hash = Some(md5_hex_lower(&format!("{wa}{cr}")));
+            }
+        }
+    }
+
+    /// 写操作所需的 AD token：`MD5(MD5(wa_inner_version + cr_version) + RD)`。
+    #[allow(dead_code)]
+    fn ad_token(&self, mode: ResolvedMode) -> Option<String> {
+        let version_hash = self.version_hash.as_ref()?;
+        let body = self.get_cmd(mode, "RD").ok()?;
+        let rd = serde_json::from_str::<Value>(&body)
+            .ok()?
+            .get("RD")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Some(md5_hex_lower(&format!("{version_hash}{rd}")))
+    }
+
     fn get_text(&self, url: &str) -> Result<String, DeviceError> {
         let mut res = self
             .agent
             .get(url)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Accept", "application/json, text/javascript, */*; q=0.01")
             .call()
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         if res.status().as_u16() == 401 {
@@ -218,13 +328,28 @@ impl DeviceClient {
             .map_err(|e| DeviceError::Network(e.to_string()))
     }
 
+    #[allow(dead_code)]
     fn post_login(&self, mode: ResolvedMode) -> Result<LoginResult, DeviceError> {
+        let hash = self.password_hash();
+        self.post_login_with_hash(mode, hash)
+    }
+
+    fn post_login_with_hash(
+        &self,
+        mode: ResolvedMode,
+        hash: String,
+    ) -> Result<LoginResult, DeviceError> {
         let url = format!("{}{}", self.base, mode.login_path());
-        let body = self.login_body(mode);
+        let mut body = format!("isTest=false&goformId=LOGIN&password={hash}");
+        if mode == ResolvedMode::Goform {
+            body.push_str("&username=");
+        }
         let mut res = self
             .agent
             .post(&url)
-            .content_type("application/x-www-form-urlencoded")
+            .content_type("application/x-www-form-urlencoded; charset=UTF-8")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Accept", "application/json, text/javascript, */*; q=0.01")
             .send(body)
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         let buf = res
@@ -238,19 +363,36 @@ impl DeviceClient {
     }
 
     fn try_login_mode(&mut self, mode: ResolvedMode) -> Result<LoginResult, DeviceError> {
-        match self.post_login(mode)? {
-            LoginResult::Ok => {
+        // 登录前先用 GET 探测固件的摘要方案（不消耗登录次数）。
+        // 设备连续 5 次登录失败会锁定 300 秒，绝不能靠多次试错来猜方案。
+        if !self.logged_in && self.hash_scheme.is_none() {
+            self.probe_login_context(mode);
+            let scheme = self.detect_hash_scheme(mode);
+            self.hash_scheme = Some(scheme);
+        }
+
+        // 已确定的方案（None = 老固件 Base64）
+        let scheme = self.hash_scheme.clone().flatten();
+        let hash = self.password_hash_for(scheme.as_deref());
+        let result = self.post_login_with_hash(mode, hash);
+        match result {
+            Ok(LoginResult::Ok) => {
                 self.resolved = Some(mode);
                 self.logged_in = true;
                 self.auth_failed = false;
                 self.relogin_count = 0;
                 Ok(LoginResult::Ok)
             }
-            other => {
+            Ok(LoginResult::Locked) => {
+                self.auth_failed = true;
+                Err(DeviceError::AuthFailed(LoginResult::Locked))
+            }
+            Ok(other) => {
                 // 登录失败：记住状态，避免连续重试触发设备端的锁定。
                 self.auth_failed = true;
                 Err(DeviceError::AuthFailed(other))
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -262,6 +404,7 @@ impl DeviceClient {
             (ApiMode::Reqproc, _) => vec![ResolvedMode::Reqproc],
             (ApiMode::Goform, _) => vec![ResolvedMode::Goform],
         };
+        // 已确认的摘要方案会在各模式间共享，避免重复尝试导致设备锁定。
         let mut first_error = None;
         for mode in candidates {
             match self.try_login_mode(mode) {

@@ -458,3 +458,48 @@ pub const EXIT_HAS_SEPARATOR: bool = true;
 - 设置窗口 380×320 → **400×400**（新增透明度档位行后需要更多空间）；
 - 初始位置由 `Bounds::centered`（屏幕正中）改为 **屏幕右上角**（距右上 16px，
   基于 `primary_display().visible_bounds()`，避开任务栏）。
+
+### 第五轮：认证失败排查（2026-12-29 21:xx）
+
+用户反馈「输入密码后依旧认证失败」，并建议检查网页密码实际提交位置、是否获取 token。
+
+#### 排查结论：网页登录并非简单提交 Base64 密码
+
+查阅了两个独立的开源实现，确认中兴设备存在**三代登录协议**：
+
+| 来源 | 登录密码摘要 | 其它要求 |
+| --- | --- | --- |
+| 本项目原实现 | `Base64(明文密码)` | 无 |
+| `marcin85/zte_fetch`（shell） | `SHA256(Base64(明文密码))` 大写十六进制 | 先访问 `index.html` 初始化 Cookie；带 `X-Requested-With` / `Referer` |
+| `FiloAle/Routy`（Swift） | `SHA256(SHA256(明文密码) + LD)`，其中 `LD` 是先 GET `cmd=LD` 取得的盐值 | 手动维护 `Set-Cookie`；写操作还需 `AD = MD5(MD5(wa_inner_version + cr_version) + RD)` token |
+
+关键点：**网页登录会先取盐值 `LD`，把盐值和两次 SHA256 拼起来再提交**。
+本项目一直只提交 `Base64(密码)`，在带盐值的新固件上必然失败（设备返回 `result=3`）。
+
+#### 实现
+
+新增 `src/hash.rs`：纯 Rust 的 SHA-256 / MD5 实现（自写，无 sha2/md-5/ring 依赖，
+避免拉入 OpenSSL，保持发布包低占用），已用标准测试向量验证。
+
+`src/device.rs` 的登录流程改为「**先探测、后登录**」：
+
+1. `probe_login_context()`：GET `/index.html` 让设备下发会话 Cookie；
+   GET `cmd=cr_version,wa_inner_version` 记录固件版本（供 AD token 用）；
+2. `detect_hash_scheme()`：GET `cmd=LD` 取盐值 →
+   - 有盐值：`SHA256(SHA256(密码) + LD)`
+   - 无盐值但有版本号：`SHA256(Base64(密码))`
+   - 两者皆无：`Base64(密码)`（老固件）
+3. 用**唯一确定的**方案登录一次，失败即停。
+
+**关键约束**：设备连续 5 次登录失败会锁定 300 秒，所以**绝不能靠多次试错猜方案**。
+探测全部用 GET 完成，不消耗登录次数；方案一旦确定就固定下来。
+（`tests/device_tests.rs` 中 `failed_login_does_not_loop` 专门锁定这条约束。）
+
+同时补齐网页登录必需的请求头：`X-Requested-With: XMLHttpRequest`、
+`Accept: application/json, text/javascript, */*; q=0.01`、
+`Content-Type: application/x-www-form-urlencoded; charset=UTF-8`。
+
+#### 顺带修复
+
+- 改配置后重启轮询线程前，先停掉旧线程，避免新旧线程同时用旧密码登录触发锁定；
+- 认证失败时显示设备返回的具体原因（密码错误 / 已锁定 / 无效响应），而不是笼统的「认证失败」。
