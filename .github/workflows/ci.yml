@@ -93,7 +93,34 @@ jobs:
         run: exit 1
 
       - name: Unit tests
-        run: cargo test --all-targets
+        id: tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --all-targets 2>&1 | tee test.log
+          echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: Publish test output
+        if: env.TEST_EXIT != '0'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html, urllib.parse
+          lines = open('test.log', encoding='utf-8', errors='replace').read().splitlines()
+          print('::group::TEST OUTPUT')
+          for line in lines[:300]:
+              print(html.escape(line))
+          print('::endgroup::')
+          for i, line in enumerate(lines[:300]):
+              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
+              print(f"::error title=test-{i:03d}::{msg}")
+          PY
+
+      - name: Fail on tests
+        if: env.TEST_EXIT != '0'
+        shell: bash
+        run: exit 1
 
       - name: Release build
         run: cargo build --release
@@ -178,7 +205,34 @@ jobs:
         run: exit 1
 
       - name: Unit tests
-        run: cargo test --all-targets
+        id: tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --all-targets 2>&1 | tee test.log
+          echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: Publish test output
+        if: env.TEST_EXIT != '0'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html, urllib.parse
+          lines = open('test.log', encoding='utf-8', errors='replace').read().splitlines()
+          print('::group::TEST OUTPUT')
+          for line in lines[:300]:
+              print(html.escape(line))
+          print('::endgroup::')
+          for i, line in enumerate(lines[:300]):
+              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
+              print(f"::error title=test-{i:03d}::{msg}")
+          PY
+
+      - name: Fail on tests
+        if: env.TEST_EXIT != '0'
+        shell: bash
+        run: exit 1
 
       - name: Release build
         run: cargo build --release
