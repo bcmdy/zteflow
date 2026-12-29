@@ -1,0 +1,459 @@
+//! HTTP 客户端：两种接口模式、登录与会话维持、折叠区按需字段。
+//! 使用 ureq 3.6 阻塞式单线程请求，不引入 tokio / reqwest / TLS。
+
+use std::io::Read;
+use std::time::Duration;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde_json::Value;
+use ureq::Agent;
+
+use crate::parse::{
+    CORE_FIELDS, CellInfo, LoginResult, QoS, QOS_AT_COMMANDS, SessionState, Status, SysStat,
+    format_percent, is_logged_in, parse_cell, parse_login_result, parse_qci, parse_status,
+    parse_sysstat, parse_wifi_password,
+};
+
+pub const DEFAULT_BASE: &str = "http://192.168.0.1";
+pub const DEFAULT_INTERVAL_SECS: u64 = 3;
+pub const MIN_INTERVAL_SECS: u64 = 1;
+pub const MAX_INTERVAL_SECS: u64 = 30;
+pub const MAX_AUTO_RELOGIN: u32 = 2;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_TEXT_BYTES: u64 = 64 * 1024;
+const MAX_QR_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiMode {
+    Auto,
+    Reqproc,
+    Goform,
+}
+
+impl ApiMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiMode::Auto => "自动",
+            ApiMode::Reqproc => "reqproc",
+            ApiMode::Goform => "goform",
+        }
+    }
+
+    fn resolved(self) -> ResolvedMode {
+        match self {
+            ApiMode::Auto | ApiMode::Reqproc => ResolvedMode::Reqproc,
+            ApiMode::Goform => ResolvedMode::Goform,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedMode {
+    Reqproc,
+    Goform,
+}
+
+impl ResolvedMode {
+    fn login_path(self) -> &'static str {
+        match self {
+            ResolvedMode::Reqproc => "/reqproc/proc_post",
+            ResolvedMode::Goform => "/goform/goform_set_cmd_process",
+        }
+    }
+
+    fn get_path(self) -> &'static str {
+        match self {
+            ResolvedMode::Reqproc => "/reqproc/proc_get",
+            ResolvedMode::Goform => "/goform/goform_get_cmd_process",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            ResolvedMode::Reqproc => ResolvedMode::Goform,
+            ResolvedMode::Goform => ResolvedMode::Reqproc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceError {
+    Network(String),
+    SessionExpired,
+    AuthFailed(LoginResult),
+    InvalidResponse,
+}
+
+impl std::fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeviceError::Network(msg) => write!(f, "网络错误: {msg}"),
+            DeviceError::SessionExpired => write!(f, "会话过期"),
+            DeviceError::AuthFailed(result) => write!(f, "登录失败: {result:?}"),
+            DeviceError::InvalidResponse => write!(f, "响应无效"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Details {
+    pub sys: SysStat,
+    pub cell: CellInfo,
+    pub qci: QoS,
+    pub ssid: String,
+    pub wifi_password: Option<String>,
+    pub qrcode: Option<Vec<u8>>,
+}
+
+impl Details {
+    pub fn sys_text(&self) -> String {
+        format!(
+            "CPU {} / 运存 {}",
+            format_percent(self.sys.cpu),
+            format_percent(self.sys.mem)
+        )
+    }
+
+    pub fn cell_text(&self) -> String {
+        self.cell.detail()
+    }
+
+    pub fn qci_text(&self) -> String {
+        match self.qci.qci {
+            Some(q) => q.to_string(),
+            None => "--".to_string(),
+        }
+    }
+}
+
+pub struct DeviceClient {
+    base: String,
+    password: String,
+    mode: ApiMode,
+    resolved: Option<ResolvedMode>,
+    agent: Agent,
+    relogin_count: u32,
+    qci_backoff_until: Option<std::time::Instant>,
+    qci_cmd: Option<String>,
+}
+
+impl DeviceClient {
+    pub fn new(base: impl Into<String>, password: impl Into<String>, mode: ApiMode) -> Self {
+        let agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_global(Some(GLOBAL_TIMEOUT))
+            .proxy(None)
+            .build()
+            .into();
+        Self {
+            base: base.into().trim_end_matches('/').to_string(),
+            password: password.into(),
+            mode,
+            resolved: match mode {
+                ApiMode::Auto => None,
+                ApiMode::Reqproc => Some(ResolvedMode::Reqproc),
+                ApiMode::Goform => Some(ResolvedMode::Goform),
+            },
+            agent,
+            relogin_count: 0,
+            qci_backoff_until: None,
+            qci_cmd: None,
+        }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn mode(&self) -> ApiMode {
+        self.mode
+    }
+
+    /// 构造登录表单（模式 B 额外带空 `username`，兼容 U15）。
+    pub fn login_body(&self, mode: ResolvedMode) -> String {
+        let encoded = BASE64.encode(self.password.as_bytes());
+        let mut body = format!("isTest=false&goformId=LOGIN&password={encoded}");
+        if mode == ResolvedMode::Goform {
+            body.push_str("&username=");
+        }
+        body
+    }
+
+    fn get_text(&self, url: &str) -> Result<String, DeviceError> {
+        let mut res = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|e| DeviceError::Network(e.to_string()))?;
+        if res.status().as_u16() == 401 {
+            return Err(DeviceError::SessionExpired);
+        }
+        if !res.status().is_success() {
+            return Err(DeviceError::Network(format!("HTTP {}", res.status().as_u16())));
+        }
+        let mut buf = Vec::new();
+        res.body_mut()
+            .with_config()
+            .limit(MAX_TEXT_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| DeviceError::Network(e.to_string()))?;
+        String::from_utf8(buf).map_err(|_| DeviceError::InvalidResponse)
+    }
+
+    fn get_bytes(&self, url: &str) -> Result<Vec<u8>, DeviceError> {
+        let mut res = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|e| DeviceError::Network(e.to_string()))?;
+        if res.status().as_u16() == 401 {
+            return Err(DeviceError::SessionExpired);
+        }
+        if !res.status().is_success() {
+            return Err(DeviceError::Network(format!("HTTP {}", res.status().as_u16())));
+        }
+        let mut buf = Vec::new();
+        res.body_mut()
+            .with_config()
+            .limit(MAX_QR_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| DeviceError::Network(e.to_string()))?;
+        Ok(buf)
+    }
+
+    fn post_login(&self, mode: ResolvedMode) -> Result<LoginResult, DeviceError> {
+        let url = format!("{}{}", self.base, mode.login_path());
+        let body = self.login_body(mode);
+        let mut res = self
+            .agent
+            .post(&url)
+            .content_type("application/x-www-form-urlencoded")
+            .send(body)
+            .map_err(|e| DeviceError::Network(e.to_string()))?;
+        let mut buf = Vec::new();
+        res.body_mut()
+            .with_config()
+            .limit(MAX_TEXT_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| DeviceError::Network(e.to_string()))?;
+        let text = String::from_utf8_lossy(&buf);
+        Ok(parse_login_result(&text))
+    }
+
+    fn try_login_mode(&mut self, mode: ResolvedMode) -> Result<LoginResult, DeviceError> {
+        match self.post_login(mode)? {
+            LoginResult::Ok => {
+                self.resolved = Some(mode);
+                self.relogin_count = 0;
+                Ok(LoginResult::Ok)
+            }
+            other => Err(DeviceError::AuthFailed(other)),
+        }
+    }
+
+    /// 自动模式先试 A（reqproc），失败再试 B（goform）；成功后记住模式。
+    pub fn login(&mut self) -> Result<LoginResult, DeviceError> {
+        let candidates = match (self.mode, self.resolved) {
+            (ApiMode::Auto, Some(m)) => vec![m],
+            (ApiMode::Auto, None) => vec![ResolvedMode::Reqproc, ResolvedMode::Goform],
+            (ApiMode::Reqproc, _) => vec![ResolvedMode::Reqproc],
+            (ApiMode::Goform, _) => vec![ResolvedMode::Goform],
+        };
+        let mut first_error = None;
+        for mode in candidates {
+            match self.try_login_mode(mode) {
+                Ok(result) => return Ok(result),
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or(DeviceError::AuthFailed(LoginResult::Failed)))
+    }
+
+    fn get_cmd(&self, mode: ResolvedMode, cmd: &str) -> Result<String, DeviceError> {
+        let url = format!(
+            "{}{}?multi_data=1&cmd={}",
+            self.base,
+            mode.get_path(),
+            percent_encode(cmd)
+        );
+        self.get_text(&url)
+    }
+
+    fn fetch_with(&self, mode: ResolvedMode) -> Result<Status, DeviceError> {
+        let body = self.get_cmd(mode, CORE_FIELDS)?;
+        parse_status(&body).map_err(|_| DeviceError::InvalidResponse)
+    }
+
+    /// 自动模式下按顺序探测：先 A（reqproc）失败再试 B（goform），成功后记住模式。
+    fn detect_mode(&mut self) -> Option<ResolvedMode> {
+        if let Some(mode) = self.resolved {
+            return Some(mode);
+        }
+        match self.mode {
+            ApiMode::Reqproc => {
+                self.resolved = Some(ResolvedMode::Reqproc);
+                Some(ResolvedMode::Reqproc)
+            }
+            ApiMode::Goform => {
+                self.resolved = Some(ResolvedMode::Goform);
+                Some(ResolvedMode::Goform)
+            }
+            ApiMode::Auto => {
+                for candidate in [ResolvedMode::Reqproc, ResolvedMode::Goform] {
+                    if self.try_login_mode(candidate).is_ok() {
+                        return Some(candidate);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// 单次核心轮询：会话过期时最多自动重登 2 次，登录失败立即停止（防 5 次锁定）。
+    pub fn poll_once(&mut self) -> Result<Status, DeviceError> {
+        let Some(mode) = self.detect_mode() else {
+            // 自动模式 A/B 均登录失败：不再重试
+            return Err(DeviceError::AuthFailed(LoginResult::Failed));
+        };
+
+        let mut relogins = 0u32;
+        loop {
+            match self.fetch_with(mode) {
+                Ok(status) if status.session == SessionState::Ok => {
+                    self.relogin_count = 0;
+                    return Ok(status);
+                }
+                Ok(_) | Err(DeviceError::SessionExpired) => {
+                    if relogins >= MAX_AUTO_RELOGIN {
+                        return Err(DeviceError::SessionExpired);
+                    }
+                    relogins += 1;
+                    self.relogin_count = relogins;
+                    match self.try_login_mode(mode) {
+                        Ok(_) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn at_base(&self) -> String {
+        // 将主地址的端口替换为 9090；无显式端口时追加 :9090
+        match self.base.rsplit_once(':') {
+            Some((host, _port)) if !host.ends_with(']') && !host.contains('/') => {
+                format!("{host}:9090")
+            }
+            _ => format!("{}:9090", self.base),
+        }
+    }
+}
+
+/// 仅编码表单 / query 参数中的特殊字符，避免引入 url crate。
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 给定的 JSON 响应是否处于登录态（供测试与诊断）。
+pub fn response_logged_in(body: &str) -> bool {
+    is_logged_in(body)
+}
+
+/// 把限额与月流量转成展示文本。
+pub fn limit_text(status: &Status) -> Option<String> {
+    status
+        .limit
+        .as_ref()
+        .map(|l| format!("{}%", l.percent.round() as u32))
+}
+
+/// 从 `/sysstat.json` 之外的主接口 JSON 中读取可选限额提示百分比（兼容测试）。
+pub fn alert_percent(body: &str) -> Option<u64> {
+    let obj: Value = serde_json::from_str(body).ok()?;
+    if field_u64(obj.get("data_volume_limit_switch")) != 1 {
+        return None;
+    }
+    let p = field_u64(obj.get("data_volume_alert_percent"));
+    (p > 0).then_some(p)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_body_base64_and_goform_username() {
+        let reqproc = DeviceClient::new(DEFAULT_BASE, "1234", ApiMode::Reqproc);
+        assert_eq!(
+            reqproc.login_body(ResolvedMode::Reqproc),
+            format!("isTest=false&goformId=LOGIN&password={}", BASE64.encode("1234"))
+        );
+        let goform = DeviceClient::new(DEFAULT_BASE, "1234", ApiMode::Goform);
+        assert_eq!(
+            goform.login_body(ResolvedMode::Goform),
+            format!(
+                "isTest=false&goformId=LOGIN&password={}&username=",
+                BASE64.encode("1234")
+            )
+        );
+    }
+
+    #[test]
+    fn percent_encode_special_chars() {
+        assert_eq!(percent_encode("AT+CGEQOSRDP=1"), "AT%2BCGEQOSRDP%3D1");
+        assert_eq!(percent_encode("isTest=false&goformId=LOGIN"), "isTest%3Dfalse%26goformId%3DLOGIN");
+    }
+
+    #[test]
+    fn at_base_swaps_port() {
+        assert_eq!(
+            DeviceClient::new("http://192.168.0.1", "", ApiMode::Auto).at_base(),
+            "http://192.168.0.1:9090"
+        );
+        assert_eq!(
+            DeviceClient::new("http://192.168.1.1:8080/", "", ApiMode::Auto).at_base(),
+            "http://192.168.1.1:9090"
+        );
+    }
+
+    #[test]
+    fn core_query_is_compact() {
+        let q = format!("multi_data=1&cmd={}", percent_encode(CORE_FIELDS));
+        assert!(q.starts_with("multi_data=1&cmd="));
+        assert!(q.contains("realtime_tx_thrpt"));
+        assert!(q.contains("SSID1"));
+    }
+
+    #[test]
+    fn alert_percent_helper() {
+        assert_eq!(
+            alert_percent(r#"{"data_volume_limit_switch":"1","data_volume_alert_percent":"80"}"#),
+            Some(80)
+        );
+        assert_eq!(alert_percent(r#"{"data_volume_limit_switch":"0"}"#), None);
+    }
+
+    #[test]
+    fn mode_labels() {
+        assert_eq!(ApiMode::Auto.as_str(), "自动");
+        assert_eq!(ApiMode::Reqproc.as_str(), "reqproc");
+        assert_eq!(ApiMode::Goform.as_str(), "goform");
+    }
+}
