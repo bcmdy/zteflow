@@ -1,0 +1,186 @@
+//! 统一的菜单定义：托盘右键菜单与窗口右键菜单共用同一套条目与动作。
+//!
+//! - 托盘菜单用 `tray-icon` / `muda` 的原生菜单；
+//! - 窗口菜单用 GPUI 在窗口内自绘（避免引入 `gpui-component` 依赖树）。
+
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
+
+use crate::model::Indicator;
+
+/// 菜单动作。托盘与窗口两侧都映射到同一组动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    /// 显示 / 隐藏主窗口
+    ToggleWindow,
+    /// 立即触发一次轮询
+    Refresh,
+    /// 打开设置窗口
+    OpenSettings,
+    /// 切换窗口置顶
+    ToggleAlwaysOnTop,
+    /// 退出进程
+    Exit,
+}
+
+/// 菜单项定义（描述性数据，托盘与窗口菜单都从这里生成）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuSpec {
+    pub action: MenuAction,
+    pub label: &'static str,
+    /// 是否为分隔线
+    pub separator: bool,
+    /// 是否显示勾选态（当前仅「置顶」使用）
+    pub checkable: bool,
+}
+
+/// 完整菜单定义（顺序即显示顺序）。
+pub const MENU_SPECS: &[MenuSpec] = &[
+    MenuSpec {
+        action: MenuAction::ToggleWindow,
+        label: "显示 / 隐藏窗口",
+        separator: false,
+        checkable: false,
+    },
+    MenuSpec {
+        action: MenuAction::Refresh,
+        label: "刷新",
+        separator: false,
+        checkable: false,
+    },
+    MenuSpec {
+        action: MenuAction::OpenSettings,
+        label: "设置",
+        separator: false,
+        checkable: false,
+    },
+    MenuSpec {
+        action: MenuAction::ToggleAlwaysOnTop,
+        label: "置顶",
+        separator: false,
+        checkable: true,
+    },
+    MenuSpec {
+        action: MenuAction::Exit,
+        label: "退出",
+        separator: true,
+        checkable: false,
+    },
+];
+
+/// 菜单动作对应的 `muda` 菜单项 ID（托盘侧使用）。
+pub fn muda_id(action: MenuAction) -> &'static str {
+    match action {
+        MenuAction::ToggleWindow => "zteflow.toggle",
+        MenuAction::Refresh => "zteflow.refresh",
+        MenuAction::OpenSettings => "zteflow.settings",
+        MenuAction::ToggleAlwaysOnTop => "zteflow.always_on_top",
+        MenuAction::Exit => "zteflow.exit",
+    }
+}
+
+/// 由 `muda` 菜单项 ID 反查动作。
+pub fn action_from_muda_id(id: &str) -> Option<MenuAction> {
+    MENU_SPECS
+        .iter()
+        .find(|spec| muda_id(spec.action) == id)
+        .map(|spec| spec.action)
+}
+
+/// 构造托盘原生菜单。
+///
+/// 返回值：(菜单, 「置顶」勾选项, 普通菜单项数量)。
+/// 「置顶」用 `CheckMenuItem` 以便显示勾选态。
+pub fn build_tray_menu() -> (Menu, CheckMenuItem, usize) {
+    let menu = Menu::new();
+    let mut always_on_top = None;
+    let mut plain_count = 0usize;
+    for spec in MENU_SPECS {
+        if spec.separator {
+            continue;
+        }
+        if spec.checkable {
+            let item = CheckMenuItem::with_id(muda_id(spec.action), spec.label, true, false, None);
+            let _ = menu.append(&item);
+            always_on_top = Some(item);
+        } else {
+            let item = MenuItem::with_id(muda_id(spec.action), spec.label, true, None);
+            let _ = menu.append(&item);
+            plain_count += 1;
+        }
+    }
+    (
+        menu,
+        always_on_top.expect("菜单定义中必须包含可勾选项"),
+        plain_count,
+    )
+}
+
+/// 菜单事件 → 动作。
+pub fn action_from_menu_event(event: &MenuEvent) -> Option<MenuAction> {
+    action_from_muda_id(event.id().0.as_str())
+}
+
+/// 托盘 tooltip：状态 + 一行摘要。
+pub fn tray_tooltip(indicator: Indicator, summary: &str) -> String {
+    if summary.is_empty() {
+        format!("ZteFlow · {}", indicator.label())
+    } else {
+        format!("ZteFlow · {} · {}", indicator.label(), summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_specs_are_unique_and_have_labels() {
+        let mut ids = Vec::new();
+        for spec in MENU_SPECS {
+            assert!(!spec.label.is_empty());
+            ids.push(muda_id(spec.action));
+        }
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len());
+    }
+
+    #[test]
+    fn action_roundtrip() {
+        for spec in MENU_SPECS {
+            if spec.separator {
+                continue;
+            }
+            assert_eq!(action_from_muda_id(muda_id(spec.action)), Some(spec.action));
+        }
+        assert_eq!(action_from_muda_id("unknown"), None);
+    }
+
+    #[test]
+    fn tray_menu_builds() {
+        let (menu, always_on_top, plain_count) = build_tray_menu();
+        let expected_plain = MENU_SPECS
+            .iter()
+            .filter(|s| !s.separator && !s.checkable)
+            .count();
+        assert_eq!(plain_count, expected_plain);
+        assert_eq!(
+            menu.items().len(),
+            MENU_SPECS.iter().filter(|s| !s.separator).count()
+        );
+        assert_eq!(
+            always_on_top.id().0.as_str(),
+            muda_id(MenuAction::ToggleAlwaysOnTop)
+        );
+    }
+
+    #[test]
+    fn tooltip_includes_status() {
+        assert_eq!(tray_tooltip(Indicator::Online, ""), "ZteFlow · 在线");
+        assert_eq!(
+            tray_tooltip(Indicator::Offline, "↑ 0 B/s"),
+            "ZteFlow · 离线 · ↑ 0 B/s"
+        );
+    }
+}

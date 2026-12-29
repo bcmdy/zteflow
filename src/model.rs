@@ -351,7 +351,6 @@ pub struct AppState {
     pub details: Details,
     pub details_expanded: bool,
     pub hidden: bool,
-    pub settings_open: bool,
     pub show_password: bool,
     pub show_wifi_password: bool,
     pub qrcode_image: Option<Arc<gpui::RenderImage>>,
@@ -422,6 +421,20 @@ impl AppState {
                 format_bytes(s.current_total())
             ),
             _ => format!("ZteFlow · {}", self.indicator().label()),
+        }
+    }
+
+    /// 托盘 tooltip 用的一行摘要（↑/↓ 速率）。
+    pub fn summary(&self) -> String {
+        match &self.status {
+            Some(s) if self.last_error.is_none() => {
+                format!(
+                    "↑ {} ↓ {}",
+                    format_rate(s.effective_tx_thrpt()),
+                    format_rate(s.effective_rx_thrpt())
+                )
+            }
+            _ => String::new(),
         }
     }
 

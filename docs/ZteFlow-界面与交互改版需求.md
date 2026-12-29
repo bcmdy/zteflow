@@ -1,7 +1,7 @@
 # ZteFlow 界面与交互改版需求文档
 
 > 版本：v1（2026-12-29）
-> 状态：**待实施**（本轮只出文档，不改代码）
+> 状态：**已实施**（见文末「实施记录」）
 > 上游文档：[README.md](../README.md)（原《ZteFlow 需求与实施文档》）
 
 ---
@@ -319,3 +319,36 @@ Rust 在 Windows 上默认链接 console 子系统，GUI 程序需要显式声�
 原《ZteFlow 需求与实施文档》第二章描述的托盘、轮询、折叠区、折线图等**全部保留**，
 本轮只改「交互层与窗口外观」，不涉及设备协议与低占用设计。
 第九节「明确不做」里关于「历史曲线 / 多设备 / 写操作」的限制继续有效。
+
+---
+
+## 十一、实施记录（2026-12-29）
+
+本轮已按本文档实施，代码在 `main` 分支。实施要点与文档的差异：
+
+| 需求 | 实施情况 |
+| --- | --- |
+| R1 消除控制台窗口 | ✅ `src/main.rs` 首行加 `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`；实测 release 版 PE subsystem = 2（GUI），运行时无 conhost 子进程 |
+| R2 主窗口只保留信息 | ✅ 移除「刷新」「设置」「隐藏到托盘」按钮 |
+| R3 设置/刷新只在托盘菜单 | ✅ 托盘菜单项：`显示 / 隐藏窗口`、`刷新`、`设置`、`置顶`、`退出` |
+| R4 窗口右键菜单 | ✅ 窗口内自绘菜单，与托盘菜单共用 `src/menu.rs` 的 `MENU_SPECS`；**注意 GPUI 的 `on_click` 只响应左键，右键必须用 `on_aux_click`** |
+| R5 无系统标题栏 | ✅ `TitlebarOptions::appears_transparent = true` + `WindowDecorations::Client`，自绘标题区提供置顶/最小化/最大化/关闭 |
+| R6 置顶 | ✅ 新增 `src/platform.rs`：Windows 用 `SetWindowPos(HWND_TOPMOST/NOTOPMOST)`；其它平台返回 `false` 并隐藏入口 |
+| R7 整窗可拖动 | ✅ 标题区与内容区 `on_mouse_down(Left)` → `window.start_window_move()`；按钮与菜单项 `stop_propagation()` 避免误触发拖动 |
+| R8 设置独立窗口 | ✅ `SettingsApp` 作为独立窗口，通过通道把配置回传给主窗口 |
+
+### 与文档待确认项的取舍
+
+| 待确认项 | 实际取舍 |
+| --- | --- |
+| 窗口右键菜单用 Kit 还是自绘 | **自绘**（未引入 `gpui-kit` / `gpui-component`，保持极简档依赖树） |
+| Linux 是否实现置顶 | **不实现**：`ALWAYS_ON_TOP_SUPPORTED` 为 `cfg!(windows)`，Linux 上不显示置顶入口 |
+| 「关闭」按钮语义 | 隐藏到托盘（与 Alt+F4 一致）；退出走菜单「退出」 |
+| 最大化后是否允许拖动 | 保持可拖动（GPUI 在最大化态下自行处理） |
+| 设置窗口是否保留系统标题栏 | 保留 —— 它是需要被关闭的常规窗口 |
+
+### 本轮修复的历史缺陷
+
+1. **控制台窗口**：Rust 默认链接 console 子系统。
+2. **点击无反应**：GPUI 的 `on_click` 只在 `Stateful` 元素上可靠工作，且只响应左键；右键必须走 `on_aux_click`。首版两个问题叠加导致按钮完全无响应。
+3. **拖动与点击冲突**：整窗 `on_mouse_down` 会吞掉按钮点击，按钮与菜单项需要 `cx.stop_propagation()`。

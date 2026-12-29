@@ -1,29 +1,21 @@
-//! tray-icon 封装：静态状态色图标、tooltip、右键菜单（Windows 为主，Linux 使用 ksni 后端保证可编译）。
+//! tray-icon 封装：静态状态色图标、tooltip、原生右键菜单。
+//!
+//! 菜单条目与窗口右键菜单共用 `crate::menu` 的统一定义。
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{CheckMenuItem, MenuEvent};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::menu::{MenuAction, action_from_menu_event, build_tray_menu};
 use crate::model::Indicator;
 
-pub const MENU_TOGGLE: &str = "zteflow.toggle";
-pub const MENU_REFRESH: &str = "zteflow.refresh";
-pub const MENU_SETTINGS: &str = "zteflow.settings";
-pub const MENU_EXIT: &str = "zteflow.exit";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
-    ToggleWindow,
-    Refresh,
-    OpenSettings,
-    Exit,
-}
-
 pub struct TrayHandle {
-    _icon: TrayIcon,
-    pub actions: Receiver<TrayAction>,
+    icon: TrayIcon,
+    /// 「置顶」菜单项，用于同步勾选态
+    always_on_top_item: CheckMenuItem,
+    pub actions: Receiver<MenuAction>,
 }
 
 fn rgba_icon(indicator: Indicator) -> Icon {
@@ -57,19 +49,9 @@ fn rgba_icon(indicator: Indicator) -> Icon {
     Icon::from_rgba(rgba, size, size).expect("valid RGBA tray icon")
 }
 
-fn build_menu() -> (Menu, MenuItem, MenuItem, MenuItem, MenuItem) {
-    let toggle = MenuItem::with_id(MENU_TOGGLE, "显示 / 隐藏窗口", true, None);
-    let refresh = MenuItem::with_id(MENU_REFRESH, "刷新", true, None);
-    let settings = MenuItem::with_id(MENU_SETTINGS, "设置", true, None);
-    let exit = MenuItem::with_id(MENU_EXIT, "退出", true, None);
-    let menu = Menu::new();
-    let _ = menu.append_items(&[&toggle, &refresh, &settings, &exit]);
-    (menu, toggle, refresh, settings, exit)
-}
-
 /// 必须在主线程创建（Windows 托盘窗口依赖主线程消息循环；GPUI 主线程已有消息泵）。
 pub fn create_tray() -> Result<TrayHandle, String> {
-    let (menu, _toggle, _refresh, _settings, _exit) = build_menu();
+    let (menu, always_on_top_item, _plain_count) = build_tray_menu();
     let icon = TrayIconBuilder::new()
         .with_id("zteflow-tray")
         .with_icon(rgba_icon(Indicator::Relogging))
@@ -90,34 +72,33 @@ pub fn create_tray() -> Result<TrayHandle, String> {
             ..
         } = event
         {
-            let _ = tray_tx.send(TrayAction::ToggleWindow);
+            let _ = tray_tx.send(MenuAction::ToggleWindow);
         }
     }));
-    let menu_handler: Arc<dyn Fn(MenuEvent) + Send + Sync + 'static> =
-        Arc::new(move |event: MenuEvent| {
-            let action = match event.id().0.as_str() {
-                MENU_TOGGLE => Some(TrayAction::ToggleWindow),
-                MENU_REFRESH => Some(TrayAction::Refresh),
-                MENU_SETTINGS => Some(TrayAction::OpenSettings),
-                MENU_EXIT => Some(TrayAction::Exit),
-                _ => None,
-            };
-            if let Some(action) = action {
-                let _ = menu_tx.send(action);
-            }
-        });
+    let menu_handler: Arc<dyn Fn(MenuEvent) + Send + Sync + 'static> = Arc::new(move |event| {
+        if let Some(action) = action_from_menu_event(&event) {
+            let _ = menu_tx.send(action);
+        }
+    });
     MenuEvent::set_event_handler(Some(menu_handler));
 
     Ok(TrayHandle {
-        _icon: icon,
+        icon,
+        always_on_top_item,
         actions: rx,
     })
 }
 
 impl TrayHandle {
+    /// 更新状态色图标与 tooltip。
     pub fn set_status(&self, indicator: Indicator, tooltip: &str) {
-        let _ = self._icon.set_icon(Some(rgba_icon(indicator)));
-        let _ = self._icon.set_tooltip(Some(tooltip));
+        let _ = self.icon.set_icon(Some(rgba_icon(indicator)));
+        let _ = self.icon.set_tooltip(Some(tooltip));
+    }
+
+    /// 同步「置顶」菜单项的勾选态。
+    pub fn set_always_on_top(&self, on: bool) {
+        self.always_on_top_item.set_checked(on);
     }
 }
 

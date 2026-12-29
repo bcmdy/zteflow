@@ -1,25 +1,32 @@
 //! ZteFlow — 中兴随身 WiFi 低占用系统托盘流量监控。
-//! GPUI 主线程负责 UI 与托盘事件；1 条后台线程做阻塞式 ureq 轮询。
+//!
+//! 交互约定：
+//! - 主窗口只展示信息，不放功能按钮；
+//! - 「设置 / 刷新 / 置顶 / 退出」统一放在右键菜单（托盘图标与窗口内一致）；
+//! - 窗口无系统标题栏，自绘标题区；整窗可拖动。
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
 
 use gpui::{
     App, AppContext, AssetSource, Bounds, ClickEvent, Context, FocusHandle, Focusable, ImageSource,
-    InteractiveElement, KeyDownEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, div, img, prelude::*, px, rgb, size,
+    InteractiveElement, KeyDownEvent, MouseButton, Render, SharedString, TitlebarOptions, Window,
+    WindowBounds, WindowDecorations, WindowOptions, actions, div, img, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use image::Frame;
 use smallvec::SmallVec;
 
 use zteflow::chart::rate_chart;
-use zteflow::device::{ApiMode, DEFAULT_BASE};
+use zteflow::device::ApiMode;
+use zteflow::menu::{MENU_SPECS, MenuAction};
 use zteflow::model::{
     AppConfig, AppState, Command, CoreUpdate, DetailUpdate, Indicator, PollerHandle, spawn_poller,
 };
-use zteflow::tray::{TrayAction, TrayHandle};
+use zteflow::platform::{ALWAYS_ON_TOP_SUPPORTED, set_always_on_top, set_window_visible};
+use zteflow::tray::{TrayHandle, reset_event_handlers};
 
 actions!(zteflow, []);
 
@@ -42,6 +49,14 @@ struct Runtime {
     tray: TrayHandle,
 }
 
+/// 窗口内自绘右键菜单的状态。
+#[derive(Default, Clone, Copy)]
+struct ContextMenuState {
+    /// 菜单锚点（窗口逻辑坐标）
+    anchor: Option<gpui::Point<gpui::Pixels>>,
+}
+
+/// 设置窗口的表单状态。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsField {
     Address,
@@ -50,15 +65,236 @@ enum SettingsField {
     Mode,
 }
 
+struct SettingsApp {
+    base: String,
+    password: String,
+    interval: String,
+    mode: ApiMode,
+    active_field: SettingsField,
+    show_password: bool,
+    focus: FocusHandle,
+    /// 保存后把配置回传给主窗口
+    saved_tx: std::sync::mpsc::Sender<AppConfig>,
+}
+
+impl SettingsApp {
+    fn new(config: &AppConfig, saved_tx: std::sync::mpsc::Sender<AppConfig>, cx: &mut App) -> Self {
+        Self {
+            base: config.base.clone(),
+            password: config.password.clone(),
+            interval: config.interval_secs.to_string(),
+            mode: config.mode,
+            active_field: SettingsField::Address,
+            show_password: false,
+            focus: cx.focus_handle(),
+            saved_tx,
+        }
+    }
+
+    fn current_config(&self) -> AppConfig {
+        AppConfig {
+            base: self.base.clone(),
+            password: self.password.clone(),
+            mode: self.mode,
+            interval_secs: self.interval.trim().parse::<u64>().unwrap_or(3),
+        }
+        .normalized()
+    }
+
+    fn save(&mut self) {
+        let _ = self.saved_tx.send(self.current_config());
+    }
+
+    fn edit_active_field(&mut self, key: &str) {
+        let target = match self.active_field {
+            SettingsField::Address => &mut self.base,
+            SettingsField::Password => &mut self.password,
+            SettingsField::Interval => &mut self.interval,
+            SettingsField::Mode => return,
+        };
+        match key {
+            "backspace" => {
+                target.pop();
+            }
+            "space" => target.push(' '),
+            "slash" => target.push('/'),
+            "colon" => target.push(':'),
+            "period" => target.push('.'),
+            "minus" => target.push('-'),
+            "underscore" => target.push('_'),
+            "at" => target.push('@'),
+            "equal" => target.push('='),
+            "plus" => target.push('+'),
+            "shift-slash" => target.push('?'),
+            _ if key.len() == 1 => target.push_str(key),
+            _ => {}
+        }
+    }
+}
+
+impl Focusable for SettingsApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for SettingsApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let base = self.base.clone();
+        let masked = if self.show_password {
+            self.password.clone()
+        } else {
+            "*".repeat(self.password.chars().count())
+        };
+        let interval = self.interval.clone();
+        let mode = self.mode;
+        let active = self.active_field;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .size_full()
+            .bg(rgb(0x11161D))
+            .text_color(rgb(0xE6EDF3))
+            .text_sm()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if key == "enter" {
+                    this.save();
+                    window.remove_window();
+                    return;
+                }
+                if key == "escape" {
+                    window.remove_window();
+                    return;
+                }
+                this.edit_active_field(key);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(label("设备地址（默认 http://192.168.0.1）"))
+            .child(
+                div()
+                    .id("settings-address")
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.active_field = SettingsField::Address;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))
+                    .child(input_box(&base, active == SettingsField::Address)),
+            )
+            .child(label("登录密码（仅存内存，不落盘）"))
+            .child(
+                div()
+                    .id("settings-password")
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.active_field = SettingsField::Password;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))
+                    .child(input_box(&masked, active == SettingsField::Password))
+                    .child(button(
+                        "显示/隐藏",
+                        cx.listener(|this, _, _, cx| {
+                            this.show_password = !this.show_password;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(label("轮询间隔（1–30 秒，默认 3）"))
+            .child(
+                div()
+                    .id("settings-interval")
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.active_field = SettingsField::Interval;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))
+                    .child(input_box(&interval, active == SettingsField::Interval)),
+            )
+            .child(label("接口模式（自动先试 reqproc，失败试 goform）"))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(mode_button(
+                        "自动",
+                        ApiMode::Auto,
+                        mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.mode = ApiMode::Auto;
+                            this.active_field = SettingsField::Mode;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(mode_button(
+                        "reqproc",
+                        ApiMode::Reqproc,
+                        mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.mode = ApiMode::Reqproc;
+                            this.active_field = SettingsField::Mode;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(mode_button(
+                        "goform",
+                        ApiMode::Goform,
+                        mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.mode = ApiMode::Goform;
+                            this.active_field = SettingsField::Mode;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .justify_end()
+                    .mt_2()
+                    .child(button(
+                        "保存",
+                        cx.listener(|this, _, window, _| {
+                            this.save();
+                            window.remove_window();
+                        }),
+                    ))
+                    .child(button(
+                        "取消",
+                        cx.listener(|_, _, window, _| {
+                            window.remove_window();
+                        }),
+                    )),
+            )
+    }
+}
+
 struct ZteFlowApp {
     state: AppState,
     runtime: Option<Runtime>,
-    settings_focus: FocusHandle,
-    field_address: String,
-    field_password: String,
-    field_interval: String,
-    field_mode: ApiMode,
-    active_field: SettingsField,
+    menu: ContextMenuState,
+    always_on_top: bool,
+    maximized: bool,
+    focus: FocusHandle,
+    /// 设置窗口保存后回传配置的通道
+    settings_rx: Option<Receiver<AppConfig>>,
 }
 
 impl ZteFlowApp {
@@ -66,12 +302,11 @@ impl ZteFlowApp {
         Self {
             state: AppState::default(),
             runtime: None,
-            settings_focus: cx.focus_handle(),
-            field_address: DEFAULT_BASE.to_string(),
-            field_password: String::new(),
-            field_interval: "3".to_string(),
-            field_mode: ApiMode::Auto,
-            active_field: SettingsField::Address,
+            menu: ContextMenuState::default(),
+            always_on_top: false,
+            maximized: false,
+            focus: cx.focus_handle(),
+            settings_rx: None,
         }
     }
 
@@ -83,9 +318,9 @@ impl ZteFlowApp {
 
     fn sync_tray(&self) {
         if let Some(runtime) = &self.runtime {
-            runtime
-                .tray
-                .set_status(self.state.indicator(), &self.state.tooltip());
+            let tooltip =
+                zteflow::menu::tray_tooltip(self.state.indicator(), &self.state.summary());
+            runtime.tray.set_status(self.state.indicator(), &tooltip);
         }
     }
 
@@ -101,6 +336,16 @@ impl ZteFlowApp {
                 if let Some(bytes) = self.state.details.qrcode.clone() {
                     self.state.qrcode_image = decode_qrcode(&bytes);
                 }
+                changed = true;
+            }
+        }
+        if let Some(rx) = &self.settings_rx {
+            let mut latest = None;
+            while let Ok(config) = rx.try_recv() {
+                latest = Some(config);
+            }
+            if let Some(config) = latest {
+                self.apply_settings(config, cx);
                 changed = true;
             }
         }
@@ -141,15 +386,14 @@ impl ZteFlowApp {
     fn toggle_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.hidden {
             self.state.hidden = false;
-            #[cfg(windows)]
-            show_win32_window(window, true);
+            set_window_visible(window, true);
             window.activate_window();
             self.command(Command::SetHidden(false));
         } else {
-            #[cfg(windows)]
-            show_win32_window(window, false);
+            set_window_visible(window, false);
             self.state.hidden = true;
             self.state.chart.clear();
+            self.menu.anchor = None;
             self.command(Command::SetHidden(true));
             self.command(Command::SetDetailsExpanded(false));
         }
@@ -157,72 +401,69 @@ impl ZteFlowApp {
     }
 
     fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(windows)]
-        show_win32_window(window, false);
-        #[cfg(not(windows))]
-        let _ = window;
+        set_window_visible(window, false);
         self.state.hidden = true;
+        self.menu.anchor = None;
         self.state.chart.clear();
         self.command(Command::SetHidden(true));
         self.command(Command::SetDetailsExpanded(false));
         cx.notify();
     }
 
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.field_address = self.state.config.base.clone();
-        self.field_password = self.state.config.password.clone();
-        self.field_interval = self.state.config.interval_secs.to_string();
-        self.field_mode = self.state.config.mode;
-        self.active_field = SettingsField::Address;
-        self.state.settings_open = true;
-        self.state.show_password = false;
-        window.focus(&self.settings_focus, cx);
-        cx.notify();
+    fn open_settings(&mut self, cx: &mut App) {
+        let config = self.state.config.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.settings_rx = Some(rx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(380.0), px(320.0)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("ZteFlow 设置".into()),
+                    ..Default::default()
+                }),
+                show: true,
+                focus: true,
+                ..Default::default()
+            },
+            move |_, cx| cx.new(|cx| SettingsApp::new(&config, tx, cx)),
+        )
+        .detach_and_log_err(cx);
     }
 
-    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let interval = self.field_interval.trim().parse::<u64>().unwrap_or(3);
-        let config = AppConfig {
-            base: self.field_address.clone(),
-            password: self.field_password.clone(),
-            mode: self.field_mode,
-            interval_secs: interval,
-        }
-        .normalized();
-        self.state.config = config.clone();
+    /// 应用设置窗口回传的配置。
+    fn apply_settings(&mut self, config: AppConfig, cx: &mut Context<Self>) {
+        self.state.config = config;
         self.state.status = None;
         self.state.chart.clear();
         self.state.last_error = None;
-        self.state.settings_open = false;
-        self.field_interval = config.interval_secs.to_string();
-        window.blur(cx);
         self.start_poller(cx);
-        cx.notify();
     }
 
-    fn edit_active_field(&mut self, key: &str) {
-        let target = match self.active_field {
-            SettingsField::Address => &mut self.field_address,
-            SettingsField::Password => &mut self.field_password,
-            SettingsField::Interval => &mut self.field_interval,
-            SettingsField::Mode => return,
-        };
-        match key {
-            "backspace" => {
-                target.pop();
+    fn apply_menu_action(
+        &mut self,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            MenuAction::ToggleWindow => self.toggle_window(window, cx),
+            MenuAction::Refresh => self.command(Command::RefreshNow),
+            MenuAction::OpenSettings => {
+                self.open_settings(cx);
             }
-            "space" => target.push(' '),
-            "slash" => target.push('/'),
-            "colon" => target.push(':'),
-            "period" => target.push('.'),
-            "minus" => target.push('-'),
-            "underscore" => target.push('_'),
-            "at" => target.push('@'),
-            "equal" => target.push('='),
-            "plus" => target.push('+'),
-            "shift-slash" => target.push('?'),
-            _ if key.len() == 1 => target.push_str(key),
-            _ => {}
+            MenuAction::ToggleAlwaysOnTop => {
+                self.always_on_top = !self.always_on_top;
+                set_always_on_top(window, self.always_on_top);
+                cx.notify();
+            }
+            MenuAction::Exit => {
+                self.command(Command::Stop);
+                cx.quit();
+            }
         }
     }
 
@@ -234,179 +475,143 @@ impl ZteFlowApp {
             }
         }
         for action in actions {
-            match action {
-                TrayAction::ToggleWindow => self.toggle_window(window, cx),
-                TrayAction::Refresh => self.command(Command::RefreshNow),
-                TrayAction::OpenSettings => self.open_settings(window, cx),
-                TrayAction::Exit => {
-                    self.command(Command::Stop);
-                    cx.quit();
-                    return;
-                }
-            }
+            self.apply_menu_action(action, window, cx);
         }
     }
 
-    fn render_settings(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let address = self.field_address.clone();
-        let password = self.field_password.clone();
-        let interval = self.field_interval.clone();
-        let mode = self.field_mode;
-        let show_password = self.state.show_password;
-        let active = self.active_field;
-        let masked = if show_password {
-            password.clone()
-        } else {
-            "*".repeat(password.chars().count())
-        };
+    /// 自绘标题区：标题 + 置顶 / 最小化 / 最大化 / 关闭。
+    fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let always_on_top = self.always_on_top;
+        let maximized = self.maximized;
 
         div()
+            .id("titlebar")
+            .h(px(30.0))
+            .px_2()
             .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(0x1C232C))
-            .border_1()
-            .border_color(rgb(0x36404D))
-            .track_focus(&self.settings_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let key = event.keystroke.key.as_str();
-                if key == "enter" {
-                    this.apply_settings(window, cx);
-                    return;
-                }
-                if key == "escape" || key == "tab" {
-                    this.state.settings_open = false;
-                    window.blur(cx);
-                    cx.notify();
-                    return;
-                }
-                if this.active_field != SettingsField::Mode {
-                    this.edit_active_field(key);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .child(label("设备地址（默认 http://192.168.0.1）"))
+            .items_center()
+            .justify_between()
+            .bg(rgb(0x18202A))
+            .border_b_1()
+            .border_color(rgb(0x2A3441))
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
             .child(
-                div()
-                    .id("settings-address")
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = SettingsField::Address;
-                        window.focus(&this.settings_focus, cx);
-                        cx.notify();
-                    }))
-                    .child(input_box(&address, active == SettingsField::Address)),
+                div().flex().items_center().gap_2().child("ZteFlow").child(
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(status_color(self.state.indicator())),
+                ),
             )
-            .child(label("登录密码（仅存内存，不落盘）"))
             .child(
                 div()
-                    .id("settings-password")
                     .flex()
-                    .gap_2()
                     .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = SettingsField::Password;
-                        window.focus(&this.settings_focus, cx);
-                        cx.notify();
-                    }))
-                    .child(input_box(&masked, active == SettingsField::Password))
-                    .child(button(
-                        "显示/隐藏",
-                        cx.listener(|this, _, _, cx| {
-                            this.state.show_password = !this.state.show_password;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(label("轮询间隔（1–30 秒，默认 3）"))
-            .child(
-                div()
-                    .id("settings-interval")
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = SettingsField::Interval;
-                        window.focus(&this.settings_focus, cx);
-                        cx.notify();
-                    }))
-                    .child(input_box(&interval, active == SettingsField::Interval)),
-            )
-            .child(label("接口模式（自动先试 reqproc，失败试 goform）"))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(mode_button(
-                        "自动",
-                        ApiMode::Auto,
-                        mode,
-                        cx.listener(|this, _, _, cx| {
-                            this.field_mode = ApiMode::Auto;
-                            this.active_field = SettingsField::Mode;
-                            cx.notify();
+                    .gap_1()
+                    .when(ALWAYS_ON_TOP_SUPPORTED, |d| {
+                        d.child(titlebar_button(
+                            if always_on_top {
+                                "置顶 ✓"
+                            } else {
+                                "置顶"
+                            },
+                            cx.listener(|this, _, window, cx| {
+                                this.always_on_top = !this.always_on_top;
+                                set_always_on_top(window, this.always_on_top);
+                                this.sync_tray();
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(titlebar_button(
+                        "最小",
+                        cx.listener(|_, _, window, _| {
+                            window.minimize_window();
                         }),
                     ))
-                    .child(mode_button(
-                        "reqproc",
-                        ApiMode::Reqproc,
-                        mode,
-                        cx.listener(|this, _, _, cx| {
-                            this.field_mode = ApiMode::Reqproc;
-                            this.active_field = SettingsField::Mode;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(mode_button(
-                        "goform",
-                        ApiMode::Goform,
-                        mode,
-                        cx.listener(|this, _, _, cx| {
-                            this.field_mode = ApiMode::Goform;
-                            this.active_field = SettingsField::Mode;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .justify_end()
-                    .mt_2()
-                    .child(button(
-                        "保存",
+                    .child(titlebar_button(
+                        if maximized { "还原" } else { "最大化" },
                         cx.listener(|this, _, window, cx| {
-                            this.apply_settings(window, cx);
+                            this.maximized = !this.maximized;
+                            window.zoom_window();
+                            cx.notify();
                         }),
                     ))
-                    .child(button(
-                        "取消",
+                    .child(titlebar_button(
+                        "关闭",
                         cx.listener(|this, _, window, cx| {
-                            this.state.settings_open = false;
-                            window.blur(cx);
-                            cx.notify();
+                            this.hide_to_tray(window, cx);
                         }),
                     )),
             )
+    }
+
+    /// 窗口内自绘右键菜单。
+    fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let anchor = self.menu.anchor?;
+        let always_on_top = self.always_on_top;
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        for spec in MENU_SPECS {
+            if spec.separator {
+                items.push(
+                    div()
+                        .h(px(6.0))
+                        .w_full()
+                        .bg(rgb(0x2A3441))
+                        .child(div().h(px(1.0)))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            let action = spec.action;
+            let label = spec.label;
+            let checked = spec.checkable && always_on_top;
+            items.push(
+                div()
+                    .id(format!("menu-{action:?}"))
+                    .flex()
+                    .justify_between()
+                    .gap_4()
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x344255)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.menu.anchor = None;
+                        this.apply_menu_action(action, window, cx);
+                    }))
+                    .child(label)
+                    .when(checked, |d| d.child("✓"))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .id("context-menu")
+                .absolute()
+                .left(px(f32::from(anchor.x)))
+                .top(px(f32::from(anchor.y)))
+                .w(px(160.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_1()
+                .rounded_md()
+                .bg(rgb(0x1C232C))
+                .border_1()
+                .border_color(rgb(0x36404D))
+                .shadow_md()
+                .children(items),
+        )
     }
 }
 
 impl Focusable for ZteFlowApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.settings_focus.clone()
+        self.focus.clone()
     }
 }
 
@@ -416,62 +621,46 @@ impl Render for ZteFlowApp {
         self.process_tray_actions(window, cx);
 
         let indicator = self.state.indicator();
-        let indicator_color = match indicator {
-            Indicator::Online => rgb(0x22C55E),
-            Indicator::Relogging => rgb(0xFACC15),
-            Indicator::Offline => rgb(0xEF4444),
-        };
-        let status_color = if indicator == Indicator::Online {
-            rgb(0x22C55E)
-        } else {
-            rgb(0xF59E0B)
-        };
+        let menu_open = self.menu.anchor.is_some();
 
         let mut col = div()
+            .id("root")
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
             .size_full()
             .bg(rgb(0x11161D))
             .text_color(rgb(0xE6EDF3))
             .text_sm()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child("ZteFlow")
-                            .child(div().size(px(8.0)).rounded_full().bg(indicator_color))
-                            .child(indicator.label()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(button(
-                                "刷新",
-                                cx.listener(|this, _, _, cx| {
-                                    this.command(Command::RefreshNow);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button(
-                                "设置",
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_settings(window, cx);
-                                }),
-                            )),
-                    ),
-            );
+            // 注意：GPUI 的 on_click 只响应左键，右键事件走 on_aux_click。
+            .on_aux_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.is_right_click() {
+                    this.menu.anchor = Some(window.mouse_position());
+                    cx.notify();
+                }
+            }))
+            // 左键点击空白处关闭菜单
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.menu.anchor = None;
+                cx.notify();
+            }));
+
+        col = col.child(self.render_titlebar(cx));
+
+        let mut body = div()
+            .id("body")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .flex_1()
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                // 内容区整体可拖动窗口
+                window.start_window_move();
+            });
 
         if let Some(error) = &self.state.last_error {
-            col = col.child(
+            body = body.child(
                 div()
                     .text_xs()
                     .text_color(rgb(0xEF4444))
@@ -481,11 +670,11 @@ impl Render for ZteFlowApp {
 
         for (label_text, value) in self.state.summary_lines() {
             let value_color = if label_text == "实时上行" || label_text == "实时下行" {
-                status_color
+                status_color(indicator)
             } else {
                 rgb(0xE6EDF3)
             };
-            col = col.child(
+            body = body.child(
                 div()
                     .flex()
                     .justify_between()
@@ -495,50 +684,50 @@ impl Render for ZteFlowApp {
             );
         }
 
-        col = col
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0x18202A))
-                    .border_1()
-                    .border_color(rgb(0x2A3441))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x8B98A9))
-                            .child("实时速率（上行橙 / 下行蓝，最近 60 点）"),
-                    )
-                    .child(rate_chart(self.state.chart)),
-            )
-            .child(
-                div()
-                    .id("details-toggle")
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let expanded = !this.state.details_expanded;
-                        this.state.details_expanded = expanded;
-                        this.command(Command::SetDetailsExpanded(expanded));
-                        cx.notify();
-                    }))
-                    .child(if self.state.details_expanded {
-                        "▾ 设备详情"
-                    } else {
-                        "▸ 设备详情"
-                    }),
-            );
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(0x18202A))
+                .border_1()
+                .border_color(rgb(0x2A3441))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x8B98A9))
+                        .child("实时速率（上行橙 / 下行蓝，最近 60 点）"),
+                )
+                .child(rate_chart(self.state.chart)),
+        );
+
+        body = body.child(
+            div()
+                .id("details-toggle")
+                .flex()
+                .justify_between()
+                .items_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let expanded = !this.state.details_expanded;
+                    this.state.details_expanded = expanded;
+                    this.command(Command::SetDetailsExpanded(expanded));
+                    cx.notify();
+                }))
+                .child(if self.state.details_expanded {
+                    "▾ 设备详情"
+                } else {
+                    "▸ 设备详情"
+                }),
+        );
 
         if self.state.details_expanded {
             let details = self.state.details.clone();
             let qr = self.state.qrcode_image.clone();
             let show_pwd = self.state.show_wifi_password;
-            col = col
+            body = body
                 .child(
                     div()
                         .flex()
@@ -593,43 +782,30 @@ impl Render for ZteFlowApp {
                         ),
                 );
             if let Some(image) = qr {
-                col = col.child(
+                body = body.child(
                     div()
                         .flex()
                         .justify_center()
                         .child(img(ImageSource::Render(image)).size(px(128.0))),
                 );
-            } else {
-                col = col.child(div().flex().justify_between().child(label("二维码")).child(
-                    format!("{}/pic/qrcode_ssid_wifikey.png", self.state.config.base),
-                ));
             }
         }
 
-        col = col.child(
-            div()
-                .flex()
-                .justify_between()
-                .items_center()
-                .text_xs()
-                .text_color(rgb(0x8B98A9))
-                .child(format!(
-                    "间隔 {}s · {} · 3s 核心轮询",
-                    self.state.config.interval_secs,
-                    self.state.config.mode.as_str()
-                ))
-                .child(button(
-                    "隐藏到托盘",
-                    cx.listener(|this, _, window, cx| {
-                        this.hide_to_tray(window, cx);
-                    }),
-                )),
-        );
+        col = col.child(body);
 
-        if self.state.settings_open {
-            col = col.child(self.render_settings(window, cx));
+        if menu_open && let Some(menu) = self.render_context_menu(cx) {
+            col = col.child(menu);
         }
+
         col
+    }
+}
+
+fn status_color(indicator: Indicator) -> gpui::Rgba {
+    match indicator {
+        Indicator::Online => rgb(0x22C55E),
+        Indicator::Relogging => rgb(0xFACC15),
+        Indicator::Offline => rgb(0xEF4444),
     }
 }
 
@@ -643,6 +819,23 @@ fn button(
 ) -> impl IntoElement {
     div()
         .id(text)
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(0x26313E))
+        .text_color(rgb(0xE6EDF3))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x344255)))
+        .on_click(on_click)
+        .child(text)
+}
+
+fn titlebar_button(
+    text: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(format!("titlebar-{text}"))
         .px_2()
         .py_1()
         .rounded_sm()
@@ -703,22 +896,6 @@ fn decode_qrcode(bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
     ))))
 }
 
-#[cfg(windows)]
-fn show_win32_window(window: &mut Window, show: bool) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, ShowWindowAsync};
-
-    if let Ok(handle) = window.window_handle()
-        && let RawWindowHandle::Win32(win32) = handle.as_raw()
-    {
-        let hwnd = win32.hwnd.get() as HWND;
-        unsafe {
-            ShowWindowAsync(hwnd, if show { SW_RESTORE } else { SW_HIDE });
-        }
-    }
-}
-
 fn main() {
     application()
         .with_assets(EmptyAssets)
@@ -730,42 +907,32 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("ZteFlow".into()),
+                        // 自绘标题栏：不显示系统最小化 / 最大化 / 关闭按钮
+                        appears_transparent: true,
                         ..Default::default()
                     }),
+                    // Linux 走客户端装饰，避免系统标题栏
+                    window_decorations: Some(WindowDecorations::Client),
                     show: true,
-                    focus: false,
+                    focus: true,
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.on_window_should_close(cx, |_, _| false);
+                    // 系统关闭请求（Alt+F4 等）同样只隐藏到托盘，保持常驻语义
+                    window.on_window_should_close(cx, |window, _| {
+                        set_window_visible(window, false);
+                        false
+                    });
                     let app = cx.new(|cx| ZteFlowApp::new(cx));
                     app.update(cx, |app, cx| app.start_poller(cx));
-                    let weak = app.downgrade();
-                    cx.spawn(async move |cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(250))
-                                .await;
-                            let alive = cx.update(|cx| {
-                                weak.update(cx, |app, cx| {
-                                    app.drain_channels(cx);
-                                })
-                                .is_ok()
-                            });
-                            if !alive {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
                     app
                 },
             )
             .detach_and_log_err(cx);
 
-            cx.on_app_quit(|_cx| {
+            cx.on_app_quit(|_| {
                 Box::pin(async move {
-                    zteflow::tray::reset_event_handlers();
+                    reset_event_handlers();
                 })
             })
             .detach();
