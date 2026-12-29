@@ -120,7 +120,7 @@ impl ZteFlowApp {
             runtime.detail_rx = detail_rx;
             runtime.poller = poller;
         } else {
-            let tray = match tray::create_tray() {
+            let tray = match zteflow::tray::create_tray() {
                 Ok(tray) => tray,
                 Err(err) => {
                     eprintln!("ZteFlow 托盘初始化失败: {err}");
@@ -708,7 +708,9 @@ fn decode_qrcode(bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
 
 #[cfg(windows)]
 fn show_win32_window(window: &mut Window, show: bool) {
-    use raw_window_handle::Win32WindowHandle;
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, ShowWindowAsync};
 
     if let Ok(handle) = window.window_handle() {
         if let RawWindowHandle::Win32(win32) = handle.as_raw() {
