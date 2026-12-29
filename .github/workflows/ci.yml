@@ -36,14 +36,10 @@ jobs:
         shell: bash
         run: |
           cargo fmt --all -- --check > fmt.txt 2>&1 || true
-          echo "=== RUSTFMT DIFF ==="
+          echo "=== RUSTFMT DIFF (FULL) ==="
           cat fmt.txt
-          python3 - <<'PY'
-          import base64, zlib
-          data = open('fmt.txt', 'rb').read()
-          enc = base64.b64encode(zlib.compress(data, 9)).decode()
-          print(f"::error title=rustfmt-gz::{enc}")
-          PY
+          echo "=== LAST FMT LINES ==="
+          tail -n 120 fmt.txt
       - name: Clippy (-D warnings) (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
