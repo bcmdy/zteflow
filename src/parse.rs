@@ -245,7 +245,7 @@ pub fn format_duration(secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
-/// 解析登录响应：`result == "0"` 或 `"4"` 为成功；`"5"` 为锁定；其它为失败。
+/// 解析登录响应：`"0"` / `"1"` / `"4"` / `"success"` 为成功；`"5"` 为锁定；`"3"` 为密码错误；其它为失败。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginResult {
     Ok,
@@ -259,7 +259,7 @@ pub fn parse_login_result(body: &str) -> LoginResult {
         return LoginResult::Failed;
     };
     match owned_field_str(&obj, "result").as_str() {
-        "0" | "4" => LoginResult::Ok,
+        "0" | "1" | "4" | "success" => LoginResult::Ok,
         "5" => LoginResult::Locked,
         "3" => LoginResult::BadPassword,
         _ => LoginResult::Failed,
@@ -489,13 +489,18 @@ mod tests {
     #[test]
     fn parse_login_results() {
         assert_eq!(parse_login_result(r#"{"result":"0"}"#), LoginResult::Ok);
+        assert_eq!(parse_login_result(r#"{"result":"1"}"#), LoginResult::Ok);
         assert_eq!(parse_login_result(r#"{"result":"4"}"#), LoginResult::Ok);
+        assert_eq!(
+            parse_login_result(r#"{"result":"success"}"#),
+            LoginResult::Ok
+        );
         assert_eq!(parse_login_result(r#"{"result":"5"}"#), LoginResult::Locked);
         assert_eq!(
             parse_login_result(r#"{"result":"3"}"#),
             LoginResult::BadPassword
         );
-        assert_eq!(parse_login_result(r#"{"result":"1"}"#), LoginResult::Failed);
+        assert_eq!(parse_login_result(r#"{"result":"2"}"#), LoginResult::Failed);
         assert_eq!(parse_login_result(""), LoginResult::Failed);
     }
 

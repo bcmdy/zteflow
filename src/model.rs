@@ -7,9 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::chart::{RingBuffer, Sample};
-use crate::device::{
-    ApiMode, DEFAULT_BASE, DEFAULT_INTERVAL_SECS, Details, DeviceClient, DeviceError,
-};
+use crate::device::{ApiMode, DEFAULT_BASE, DEFAULT_INTERVAL_SECS, Details, DeviceClient};
 use crate::parse::{SessionState, Status, format_bytes, format_duration, format_rate};
 
 /// 核心轮询线程发回 UI 线程的消息。
@@ -148,6 +146,7 @@ struct Poller {
     failures: u32,
     need_login: bool,
     force_refresh: bool,
+    manual_refresh: bool,
     details_expanded: bool,
     last_details: Option<Instant>,
     pending: Vec<Command>,
@@ -172,6 +171,7 @@ impl Poller {
             failures: 0,
             need_login: true,
             force_refresh: false,
+            manual_refresh: false,
             details_expanded: false,
             last_details: None,
             pending: Vec::new(),
@@ -208,7 +208,10 @@ impl Poller {
                     self.last_details = None;
                 }
             }
-            Command::RefreshNow => self.force_refresh = true,
+            Command::RefreshNow => {
+                self.force_refresh = true;
+                self.manual_refresh = true;
+            }
         }
         false
     }
@@ -273,13 +276,11 @@ impl Poller {
                     self.need_login = false;
                     self.failures = 0;
                 }
-                Err(DeviceError::AuthFailed(result)) => {
-                    // 登录失败立即停止自动重登，绝不循环重试（防 5 次锁定）
-                    self.fail(DeviceError::AuthFailed(result).to_string());
-                    let delay = next_delay(self.config.interval_secs, self.hidden, self.failures);
-                    return self.wait(commands, delay);
-                }
                 Err(e) => {
+                    // 密码错误 / 设备锁定才永久停止自动重登；其它失败冷却后继续尝试。
+                    if e.is_permanent_auth_failure() {
+                        self.need_login = false;
+                    }
                     self.fail(e.to_string());
                     let delay = next_delay(self.config.interval_secs, self.hidden, self.failures);
                     return self.wait(commands, delay);
@@ -290,17 +291,24 @@ impl Poller {
         match self.client.poll_once() {
             Ok(status) => {
                 self.failures = 0;
+                self.need_login = false;
                 self.force_refresh = false;
+                self.manual_refresh = false;
                 let _ = self.core_tx.send(CoreUpdate::Sample(status));
             }
-            Err(DeviceError::AuthFailed(result)) => {
+            Err(e) if e.is_permanent_auth_failure() => {
                 self.need_login = false;
-                self.fail(DeviceError::AuthFailed(result).to_string());
+                self.fail(e.to_string());
                 let delay = next_delay(self.config.interval_secs, self.hidden, self.failures);
                 return self.wait(commands, delay);
             }
             Err(e) => {
+                if self.manual_refresh {
+                    self.client.reset_relogin_budget();
+                    self.manual_refresh = false;
+                }
                 self.fail(e.to_string());
+                // 会话过期 / 冷却中 / 网络抖动都保留会话，下轮继续自动重登。
             }
         }
 

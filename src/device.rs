@@ -22,6 +22,10 @@ pub const DEFAULT_INTERVAL_SECS: u64 = 3;
 pub const MIN_INTERVAL_SECS: u64 = 1;
 pub const MAX_INTERVAL_SECS: u64 = 30;
 pub const MAX_AUTO_RELOGIN: u32 = 2;
+/// 每次轮询最多允许的连续自动重登次数（配合 30 秒冷却，防止触发设备 5 次锁定）。
+pub const MAX_CONSECUTIVE_RELOGINS: usize = 2;
+/// 瞬时登录失败后的冷却时间，避免连续试错触发设备 5 次锁定。
+pub const RELOGIN_COOLDOWN: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_TEXT_BYTES: u64 = 64 * 1024;
@@ -72,6 +76,8 @@ pub enum DeviceError {
     SessionExpired,
     AuthFailed(LoginResult),
     InvalidResponse,
+    /// 瞬时登录失败后的冷却期，到期自动继续重登。
+    Cooldown,
 }
 
 impl std::fmt::Display for DeviceError {
@@ -88,6 +94,41 @@ impl std::fmt::Display for DeviceError {
                 }
             },
             DeviceError::InvalidResponse => write!(f, "响应无效"),
+            DeviceError::Cooldown => write!(f, "重登冷却中，稍后自动重试"),
+        }
+    }
+}
+
+impl DeviceError {
+    /// 是否为不可自动重试的认证失败（密码错误 / 设备已锁定）。
+    /// 其它失败（网络、会话过期、无效响应、未知结果）允许冷却后继续自动重登。
+    pub fn is_permanent_auth_failure(&self) -> bool {
+        matches!(
+            self,
+            DeviceError::AuthFailed(LoginResult::BadPassword)
+                | DeviceError::AuthFailed(LoginResult::Locked)
+        )
+    }
+}
+
+/// 固件使用的登录摘要方案；只缓存方案类型，不缓存盐值本身。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PasswordScheme {
+    /// 老固件：Base64(明文密码)
+    #[default]
+    Base64,
+    /// 部分新固件：SHA256(Base64(明文密码))
+    Sha256Base64,
+    /// 网页固件：每次登录重新 GET `cmd=LD`，计算 SHA256(SHA256(密码)+LD)
+    Salted,
+}
+
+impl PasswordScheme {
+    fn salt_hint(self) -> Option<&'static str> {
+        match self {
+            PasswordScheme::Base64 => None,
+            PasswordScheme::Sha256Base64 => Some(SCHEME_SHA256_B64),
+            PasswordScheme::Salted => None,
         }
     }
 }
@@ -130,15 +171,23 @@ pub struct DeviceClient {
     resolved: Option<ResolvedMode>,
     at_base_override: Option<String>,
     agent: Agent,
+    /// 手动维护的会话 Cookie（部分中兴固件的 Set-Cookie 不带 Path，ureq 的 cookie_store 会丢弃）。
+    session_cookie: std::sync::Mutex<Option<String>>,
     logged_in: bool,
-    auth_failed: bool,
-    relogin_count: u32,
+    /// 永久认证失败（密码错误 / 设备锁定）：记录原因并停止自动重登。
+    auth_failure: Option<LoginResult>,
+    /// 瞬时失败后的冷却截止时间；到期前不发送登录请求。
+    relogin_cooldown_until: Option<std::time::Instant>,
+    /// 冷却期长度：默认 30 秒，测试可缩短。
+    relogin_cooldown: Duration,
+    /// 连续自动重登次数（成功取得有效状态后清零），防止反复登录触发设备锁定。
+    consecutive_relogins: usize,
+    /// 自动模式正在探测两种接口，避免 `ensure_session` 额外重复登录。
+    login_probe_active: bool,
     qci_backoff_until: Option<std::time::Instant>,
     qci_cmd: Option<String>,
-    /// 新固件登录盐值（cmd=LD）；None 表示尝试旧协议
-    ld_salt: Option<String>,
-    /// 已确认可用的摘要方案（None = Base64 老协议）
-    hash_scheme: Option<Option<String>>,
+    /// 已确认的摘要方案类型；None 表示尚未探测。只缓存方案，不缓存盐值。
+    password_scheme: Option<PasswordScheme>,
     /// 固件版本哈希：MD5(wa_inner_version + cr_version)，用于 AD token
     version_hash: Option<String>,
 }
@@ -163,13 +212,16 @@ impl DeviceClient {
             },
             at_base_override: None,
             agent,
+            session_cookie: std::sync::Mutex::new(None),
             logged_in: false,
-            auth_failed: false,
-            relogin_count: 0,
+            auth_failure: None,
+            relogin_cooldown_until: None,
+            relogin_cooldown: RELOGIN_COOLDOWN,
+            consecutive_relogins: 0,
+            login_probe_active: false,
             qci_backoff_until: None,
             qci_cmd: None,
-            ld_salt: None,
-            hash_scheme: None,
+            password_scheme: None,
             version_hash: None,
         }
     }
@@ -182,7 +234,37 @@ impl DeviceClient {
         self.mode
     }
 
-    /// 根据已探测到的固件，计算网页登录表单使用的密码摘要。
+    /// 供集成测试缩短/跳过冷却等待；生产代码不调用。
+    pub fn set_relogin_cooldown_for_test(&mut self, duration: Duration) {
+        self.relogin_cooldown = duration;
+        self.relogin_cooldown_until = None;
+    }
+
+    /// 手动重置连续重登计数（手动刷新时使用）。
+    pub fn reset_relogin_budget(&mut self) {
+        self.consecutive_relogins = 0;
+    }
+
+    /// 登录前的统一闸门：永久失败与冷却期内都不再发送登录请求。
+    fn login_gate(&self) -> Result<(), DeviceError> {
+        if let Some(result) = self.auth_failure {
+            return Err(DeviceError::AuthFailed(result));
+        }
+        if let Some(until) = self.relogin_cooldown_until
+            && std::time::Instant::now() < until
+        {
+            return Err(DeviceError::Cooldown);
+        }
+        Ok(())
+    }
+
+    /// 进入冷却：冷却期内不再发登录请求，避免连续试错触发设备 5 次锁定。
+    fn start_cooldown(&mut self) {
+        self.logged_in = false;
+        self.relogin_cooldown_until = Some(std::time::Instant::now() + self.relogin_cooldown);
+    }
+
+    /// 根据已确认的方案，计算网页登录表单使用的密码摘要。
     ///
     /// 中兴设备至少存在三代登录协议：
     /// - 老固件：直接 `Base64(明文密码)`；
@@ -190,12 +272,7 @@ impl DeviceClient {
     /// - 带盐值固件（网页版）：先取 `cmd=LD` 得到盐值，
     ///   再算 `SHA256(SHA256(明文密码) + LD)`（大写十六进制）。
     pub fn password_hash(&self) -> String {
-        // `hash_scheme: Option<Option<String>>` —— 外层表示「是否已确认」，内层是盐值。
-        let scheme: Option<String> = match &self.hash_scheme {
-            Some(fixed) => fixed.clone(),
-            None => self.ld_salt.clone(),
-        };
-        self.password_hash_for(scheme.as_deref())
+        self.password_hash_for(self.password_scheme.unwrap_or_default().salt_hint())
     }
 
     /// 按指定方案生成密码摘要。
@@ -208,18 +285,22 @@ impl DeviceClient {
         }
     }
 
-    /// 探测固件使用的登录摘要方案。
+    /// 读取登录盐值 `LD`；请求失败或盐值为空时返回 None。
+    fn fetch_ld(&self, mode: ResolvedMode) -> Option<String> {
+        let body = self.get_cmd(mode, "LD").ok()?;
+        let obj = serde_json::from_str::<Value>(&body).ok()?;
+        let ld = obj.get("LD").and_then(Value::as_str)?;
+        (!ld.is_empty()).then(|| ld.to_string())
+    }
+
+    /// 探测固件使用的登录摘要方案，顺带返回本次读到的盐值。
     ///
     /// 全部用 GET 完成，**不消耗登录次数** —— 设备连续 5 次登录失败会锁定 300 秒，
     /// 所以必须先确定方案再登录。
-    fn detect_hash_scheme(&mut self, mode: ResolvedMode) -> Option<String> {
+    fn detect_password_scheme(&self, mode: ResolvedMode) -> (PasswordScheme, Option<String>) {
         // 新版网页登录：先取盐值 LD
-        if let Ok(body) = self.get_cmd(mode, "LD")
-            && let Ok(obj) = serde_json::from_str::<Value>(&body)
-            && let Some(ld) = obj.get("LD").and_then(Value::as_str)
-            && !ld.is_empty()
-        {
-            return Some(ld.to_string());
+        if let Some(ld) = self.fetch_ld(mode) {
+            return (PasswordScheme::Salted, Some(ld));
         }
 
         // 部分固件：LD 为空但有版本信息，网页用 SHA256(Base64(密码))
@@ -229,11 +310,11 @@ impl DeviceClient {
             let has_version =
                 obj.get("cr_version").is_some() || obj.get("wa_inner_version").is_some();
             if has_version {
-                return Some(SCHEME_SHA256_B64.to_string());
+                return (PasswordScheme::Sha256Base64, None);
             }
         }
 
-        None
+        (PasswordScheme::Base64, None)
     }
 
     /// 构造登录表单（模式 B 额外带空 `username`，兼容 U15）。
@@ -248,9 +329,6 @@ impl DeviceClient {
 
     /// 探测网页登录所需的信息：先访问首页初始化 Cookie，再取盐值 `LD` 与版本。
     fn probe_login_context(&mut self, mode: ResolvedMode) {
-        // 访问首页让设备下发会话 Cookie（ureq 的 cookies 特性自动保存）
-        let _ = self.get_text(&format!("{}/index.html", self.base));
-
         // 探测固件版本，用于写操作所需的 AD token
         if let Ok(body) = self.get_cmd(mode, "cr_version,wa_inner_version")
             && let Ok(obj) = serde_json::from_str::<Value>(&body)
@@ -264,6 +342,38 @@ impl DeviceClient {
                 self.version_hash = Some(md5_hex_lower(&format!("{wa}{cr}")));
             }
         }
+    }
+
+    /// 在登录前主动刷新会话 Cookie；记录响应头中的 Set-Cookie，供后续请求携带。
+    fn refresh_session_cookie(&mut self) {
+        let mut new_cookie = None;
+        for path in ["/index.html", "/"] {
+            if let Ok(mut res) = self
+                .agent
+                .get(format!("{}{}", self.base, path))
+                .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                .call()
+            {
+                if let Some(value) = res.headers().get("set-cookie") {
+                    new_cookie = parse_set_cookie(value.to_str().unwrap_or(""));
+                }
+                let _ = res
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_TEXT_BYTES)
+                    .read_to_vec();
+                break;
+            }
+        }
+        *self.session_cookie.lock().unwrap() = new_cookie;
+    }
+
+    fn current_cookie(&self) -> String {
+        self.session_cookie
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default()
     }
 
     /// 写操作所需的 AD token：`MD5(MD5(wa_inner_version + cr_version) + RD)`。
@@ -281,11 +391,15 @@ impl DeviceClient {
     }
 
     fn get_text(&self, url: &str) -> Result<String, DeviceError> {
-        let mut res = self
-            .agent
-            .get(url)
+        let mut req = self.agent.get(url);
+        let cookie = self.current_cookie();
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie);
+        }
+        let mut res = req
             .header("X-Requested-With", "XMLHttpRequest")
             .header("Accept", "application/json, text/javascript, */*; q=0.01")
+            .header("Referer", format!("{}/index.html", self.base))
             .call()
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         if res.status().as_u16() == 401 {
@@ -303,13 +417,22 @@ impl DeviceClient {
             .limit(MAX_TEXT_BYTES)
             .read_to_vec()
             .map_err(|e| DeviceError::Network(e.to_string()))?;
+        // 部分固件会在 GET 响应中刷新会话 Cookie。
+        if let Some(value) = res.headers().get("set-cookie")
+            && let Some(cookie) = parse_set_cookie(value.to_str().unwrap_or(""))
+        {
+            *self.session_cookie.lock().unwrap() = Some(cookie);
+        }
         String::from_utf8(buf).map_err(|_| DeviceError::InvalidResponse)
     }
 
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>, DeviceError> {
-        let mut res = self
-            .agent
-            .get(url)
+        let mut req = self.agent.get(url);
+        let cookie = self.current_cookie();
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie);
+        }
+        let mut res = req
             .call()
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         if res.status().as_u16() == 401 {
@@ -344,12 +467,16 @@ impl DeviceClient {
         if mode == ResolvedMode::Goform {
             body.push_str("&username=");
         }
-        let mut res = self
-            .agent
-            .post(&url)
+        let mut req = self.agent.post(&url);
+        let cookie = self.current_cookie();
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie);
+        }
+        let mut res = req
             .content_type("application/x-www-form-urlencoded; charset=UTF-8")
             .header("X-Requested-With", "XMLHttpRequest")
             .header("Accept", "application/json, text/javascript, */*; q=0.01")
+            .header("Referer", format!("{}/index.html", self.base))
             .send(body)
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         let buf = res
@@ -359,73 +486,123 @@ impl DeviceClient {
             .read_to_vec()
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         let text = String::from_utf8_lossy(&buf);
+        // 部分固件会在 LOGIN 响应中更新会话 Cookie。
+        if let Some(value) = res.headers().get("set-cookie")
+            && let Some(cookie) = parse_set_cookie(value.to_str().unwrap_or(""))
+        {
+            *self.session_cookie.lock().unwrap() = Some(cookie);
+        }
         Ok(parse_login_result(&text))
     }
 
     fn try_login_mode(&mut self, mode: ResolvedMode) -> Result<LoginResult, DeviceError> {
-        // 登录前先用 GET 探测固件的摘要方案（不消耗登录次数）。
-        // 设备连续 5 次登录失败会锁定 300 秒，绝不能靠多次试错来猜方案。
-        if !self.logged_in && self.hash_scheme.is_none() {
-            self.probe_login_context(mode);
-            let scheme = self.detect_hash_scheme(mode);
-            self.hash_scheme = Some(scheme);
+        self.login_gate()?;
+        if self.mode == ApiMode::Auto && self.resolved.is_none() {
+            self.login_probe_active = true;
+            self.consecutive_relogins = 0;
         }
+        if !self.login_probe_active && self.consecutive_relogins >= MAX_CONSECUTIVE_RELOGINS {
+            return Err(DeviceError::Cooldown);
+        }
+        self.consecutive_relogins += 1;
 
-        // 已确定的方案（None = 老固件 Base64）
-        let scheme = self.hash_scheme.clone().flatten();
-        let hash = self.password_hash_for(scheme.as_deref());
+        // 每次登录前 GET 首页刷新会话 Cookie；网页定时踢下线后旧 Cookie 已失效。
+        self.refresh_session_cookie();
+        self.probe_login_context(mode);
+        // 探测方案（GET 不消耗登录次数）；带盐值方案每次登录都重新取 LD，
+        // 避免网页定时踢下线并轮换盐值后重登失败。
+        let (scheme, ld) = self.detect_password_scheme(mode);
+        let scheme = self.password_scheme.unwrap_or(scheme);
+        self.password_scheme = Some(scheme);
+        let hash = match scheme {
+            PasswordScheme::Salted => match ld {
+                Some(ld) => self.password_hash_for(Some(&ld)),
+                // LD 读取失败时退化为无盐摘要，避免误发错误密码消耗登录次数。
+                None => self.password_hash_for(Some("")),
+            },
+            other => self.password_hash_for(other.salt_hint()),
+        };
         let result = self.post_login_with_hash(mode, hash);
         match result {
             Ok(LoginResult::Ok) => {
                 self.resolved = Some(mode);
                 self.logged_in = true;
-                self.auth_failed = false;
-                self.relogin_count = 0;
+                self.auth_failure = None;
+                self.relogin_cooldown_until = None;
                 Ok(LoginResult::Ok)
             }
             Ok(LoginResult::Locked) => {
-                self.auth_failed = true;
+                self.auth_failure = Some(LoginResult::Locked);
+                self.logged_in = false;
                 Err(DeviceError::AuthFailed(LoginResult::Locked))
             }
+            Ok(LoginResult::BadPassword) => {
+                self.auth_failure = Some(LoginResult::BadPassword);
+                self.logged_in = false;
+                Err(DeviceError::AuthFailed(LoginResult::BadPassword))
+            }
             Ok(other) => {
-                // 登录失败：记住状态，避免连续重试触发设备端的锁定。
-                self.auth_failed = true;
+                // 未知结果可能是瞬时故障：冷却后再允许重登，避免连续试错触发锁定。
+                self.start_cooldown();
                 Err(DeviceError::AuthFailed(other))
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                self.start_cooldown();
+                Err(e)
+            }
         }
     }
 
     /// 自动模式先试 A（reqproc），失败再试 B（goform）；成功后记住模式。
     pub fn login(&mut self) -> Result<LoginResult, DeviceError> {
+        self.login_gate()?;
         let candidates = match (self.mode, self.resolved) {
             (ApiMode::Auto, Some(m)) => vec![m],
             (ApiMode::Auto, None) => vec![ResolvedMode::Reqproc, ResolvedMode::Goform],
             (ApiMode::Reqproc, _) => vec![ResolvedMode::Reqproc],
             (ApiMode::Goform, _) => vec![ResolvedMode::Goform],
         };
+        let is_probe = self.mode == ApiMode::Auto && self.resolved.is_none();
+        let probe_limit = candidates.len();
         // 已确认的摘要方案会在各模式间共享，避免重复尝试导致设备锁定。
         let mut first_error = None;
+        if is_probe {
+            self.login_probe_active = true;
+            self.consecutive_relogins = 0;
+        }
         for mode in candidates {
+            if is_probe && self.consecutive_relogins >= probe_limit
+                || !is_probe && self.consecutive_relogins >= MAX_CONSECUTIVE_RELOGINS
+            {
+                self.login_probe_active = false;
+                return Err(DeviceError::Cooldown);
+            }
             match self.try_login_mode(mode) {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    self.login_probe_active = false;
+                    return Ok(result);
+                }
                 Err(e) => {
+                    let permanent = e.is_permanent_auth_failure();
                     if first_error.is_none() {
-                        first_error = Some(e);
+                        first_error = Some(e.clone());
+                    }
+                    if permanent {
+                        self.login_probe_active = false;
+                        return Err(e);
                     }
                 }
             }
         }
-        Err(first_error.unwrap_or(DeviceError::AuthFailed(LoginResult::Failed)))
+        self.login_probe_active = false;
+        Err(first_error.unwrap_or(DeviceError::Cooldown))
     }
 
     /// 确保已有可用会话；自动模式在这里完成接口探测与首次登录。
     ///
-    /// 登录失败后不再自动重试（设备端连续 5 次失败会锁定 300 秒）。
+    /// 只有密码错误 / 设备锁定才永久停登；其它失败允许冷却后继续自动重登。
     fn ensure_session(&mut self) -> Result<ResolvedMode, DeviceError> {
-        if self.auth_failed {
-            return Err(DeviceError::AuthFailed(LoginResult::Failed));
-        }
+        self.login_gate()?;
         let mode = match self.detect_mode() {
             Some(mode) => mode,
             None => {
@@ -435,15 +612,19 @@ impl DeviceClient {
                     .ok_or(DeviceError::AuthFailed(LoginResult::Failed))?
             }
         };
-        if !self.logged_in {
+        if !self.logged_in && self.relogin_cooldown_until.is_none() && !self.login_probe_active {
             self.try_login_mode(mode)?;
         }
         Ok(mode)
     }
 
     fn get_cmd(&self, mode: ResolvedMode, cmd: &str) -> Result<String, DeviceError> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         let url = format!(
-            "{}{}?multi_data=1&cmd={}",
+            "{}{}?multi_data=1&isTest=false&cmd={}&_={ts}",
             self.base,
             mode.get_path(),
             percent_encode(cmd)
@@ -475,7 +656,7 @@ impl DeviceClient {
         }
     }
 
-    /// 单次核心轮询：会话过期时最多自动重登 2 次，登录失败立即停止（防 5 次锁定）。
+    /// 单次核心轮询：会话过期时最多自动重登 2 次，本轮失败后立即返回（防 5 次锁定）。
     pub fn poll_once(&mut self) -> Result<Status, DeviceError> {
         let mode = self.ensure_session()?;
 
@@ -483,15 +664,19 @@ impl DeviceClient {
         loop {
             match self.fetch_with(mode) {
                 Ok(status) if status.session == SessionState::Ok => {
-                    self.relogin_count = 0;
+                    self.consecutive_relogins = 0;
+                    self.relogin_cooldown_until = None;
                     return Ok(status);
                 }
                 Ok(_) | Err(DeviceError::SessionExpired) => {
-                    if relogins >= MAX_AUTO_RELOGIN {
+                    if relogins >= MAX_AUTO_RELOGIN
+                        || self.consecutive_relogins >= MAX_CONSECUTIVE_RELOGINS
+                    {
                         return Err(DeviceError::SessionExpired);
                     }
                     relogins += 1;
-                    self.relogin_count = relogins;
+                    // 会话过期即视为已登出，下一次轮询会重新探测并登录。
+                    self.logged_in = false;
                     match self.try_login_mode(mode) {
                         Ok(_) => continue,
                         Err(e) => return Err(e),
@@ -632,6 +817,19 @@ pub fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+/// 从 `Set-Cookie` 中提取 `name=value`；忽略 Path/Domain 等属性。
+/// 中兴固件的 IP 直连 Cookie 常不带 Path，cookie_store 会因 RFC6265 规则丢弃，
+/// 因此手动保存并由后续请求显式携带。
+fn parse_set_cookie(header: &str) -> Option<String> {
+    let pair = header.split(';').next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(format!("{name}={}", value.trim()))
 }
 
 /// 给定的 JSON 响应是否处于登录态（供测试与诊断）。
