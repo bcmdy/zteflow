@@ -1,6 +1,7 @@
 //! tray-icon 封装：静态状态色图标、tooltip、右键菜单（Windows 为主，Linux 使用 ksni 后端保证可编译）。
 
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -92,18 +93,20 @@ pub fn create_tray() -> Result<TrayHandle, String> {
             let _ = tray_tx.send(TrayAction::ToggleWindow);
         }
     }));
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        let action = match event.id().0.as_str() {
-            MENU_TOGGLE => Some(TrayAction::ToggleWindow),
-            MENU_REFRESH => Some(TrayAction::Refresh),
-            MENU_SETTINGS => Some(TrayAction::OpenSettings),
-            MENU_EXIT => Some(TrayAction::Exit),
-            _ => None,
-        };
-        if let Some(action) = action {
-            let _ = menu_tx.send(action);
-        }
-    }));
+    let menu_handler: Arc<dyn Fn(MenuEvent) + Send + Sync + 'static> =
+        Arc::new(move |event: MenuEvent| {
+            let action = match event.id().0.as_str() {
+                MENU_TOGGLE => Some(TrayAction::ToggleWindow),
+                MENU_REFRESH => Some(TrayAction::Refresh),
+                MENU_SETTINGS => Some(TrayAction::OpenSettings),
+                MENU_EXIT => Some(TrayAction::Exit),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let _ = menu_tx.send(action);
+            }
+        });
+    MenuEvent::set_event_handler(Some(menu_handler));
 
     Ok(TrayHandle {
         _icon: icon,
@@ -120,6 +123,6 @@ impl TrayHandle {
 
 /// 退出时清理托盘事件回调，避免进程结束后仍有 handler 引用。
 pub fn reset_event_handlers() {
-    TrayIconEvent::set_event_handler(None);
-    MenuEvent::set_event_handler(None);
+    TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
+    let _ = MenuEvent::set_event_handler(None);
 }

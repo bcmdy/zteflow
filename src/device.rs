@@ -9,9 +9,9 @@ use serde_json::Value;
 use ureq::Agent;
 
 use crate::parse::{
-    CORE_FIELDS, CellInfo, LoginResult, QoS, SessionState, Status, SysStat, field_u64,
-    format_percent, is_logged_in, parse_cell, parse_login_result, parse_qci, parse_status,
-    parse_sysstat, parse_wifi_password,
+    CORE_FIELDS, CellInfo, LoginResult, QoS, QOS_AT_COMMANDS, SessionState, Status, SysStat,
+    field_u64, format_percent, is_logged_in, parse_cell, parse_login_result, parse_qci,
+    parse_status, parse_sysstat, parse_wifi_password,
 };
 
 pub const DEFAULT_BASE: &str = "http://192.168.0.1";
@@ -347,6 +347,99 @@ impl DeviceClient {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// 仅在折叠区展开时调用：SSID / WiFi 密码 / CPU / 运存 / 频段 / QCI / 二维码。
+    pub fn fetch_details(&mut self) -> Details {
+        let mut out = Details::default();
+        let Some(mode) = self.detect_mode() else {
+            return out;
+        };
+
+        // 主接口一次请求取 SSID1 与 WiFi 密码
+        if let Ok(body) = self.get_cmd(mode, "SSID1,WPAPSK1_encode,WPAPSK1") {
+            if let Ok(obj) = serde_json::from_str::<Value>(&body) {
+                out.ssid = obj
+                    .get("SSID1")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                out.wifi_password = parse_wifi_password(&obj);
+            }
+        }
+
+        // CPU / 运存
+        if let Ok(body) = self.get_text(&format!("{}/sysstat.json", self.base)) {
+            out.sys = parse_sysstat(&body);
+        }
+
+        // AT 桥（:9090）仅用于频段 / QCI，失败降级为 "--"
+        let at_base = self.at_base();
+        if let Ok(body) = self.get_text(&format!(
+            "{}/goform/goform_get_cmd_process?cmd=GET_LOCK_CELL",
+            at_base
+        )) {
+            out.cell = parse_cell(&body);
+        }
+
+        let now = std::time::Instant::now();
+        if self.qci_backoff_until.is_none_or(|until| now >= until) {
+            let commands = match self.qci_cmd.as_deref() {
+                Some(cmd) => {
+                    let mut list = vec![cmd];
+                    list.extend(QOS_AT_COMMANDS.iter().copied());
+                    list
+                }
+                None => QOS_AT_COMMANDS.to_vec(),
+            };
+            let mut found = None;
+            for cmd in commands {
+                let url = format!(
+                    "{}/goform/goform_set_cmd_process?goformId=EXECUTE_AT_COMMAND&at_cmd={}",
+                    at_base,
+                    percent_encode(cmd)
+                );
+                match self.get_text(&url).ok().and_then(|t| parse_qci(&t)) {
+                    Some(qci) => {
+                        self.qci_cmd = Some(cmd.to_string());
+                        self.qci_backoff_until = None;
+                        found = Some(qci);
+                        break;
+                    }
+                    None => continue,
+                }
+            }
+            match found {
+                Some(qci) => out.qci = QoS { qci: Some(qci) },
+                None => {
+                    self.qci_cmd = None;
+                    self.qci_backoff_until = Some(now + Duration::from_secs(300));
+                }
+            }
+        } else if let Some(cmd) = self.qci_cmd.clone() {
+            let url = format!(
+                "{}/goform/goform_set_cmd_process?goformId=EXECUTE_AT_COMMAND&at_cmd={}",
+                at_base,
+                percent_encode(&cmd)
+            );
+            if let Some(qci) = self.get_text(&url).ok().and_then(|t| parse_qci(&t)) {
+                out.qci = QoS { qci: Some(qci) };
+            }
+        }
+
+        // 二维码图片按需拉取
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(bytes) =
+            self.get_bytes(&format!("{}/pic/qrcode_ssid_wifikey.png?_={ts}", self.base))
+            && !bytes.is_empty()
+        {
+            out.qrcode = Some(bytes);
+        }
+        out
     }
 
     fn at_base(&self) -> String {

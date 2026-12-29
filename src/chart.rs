@@ -2,7 +2,7 @@
 
 use gpui::{
     Bounds, Context, Hsla, PathBuilder, Pixels, Render, Window, canvas, div, point, prelude::*, px,
-    rgb, size,
+    rgb,
 };
 
 pub const CAPACITY: usize = 60;
