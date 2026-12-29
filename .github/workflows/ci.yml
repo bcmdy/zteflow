@@ -51,7 +51,10 @@ jobs:
 
       - name: Fail on format
         if: env.FMT_EXIT != '0'
-        run: exit 1
+        shell: bash
+        run: |
+          echo "::error title=fmt-status::FMT_EXIT=$FMT_EXIT"
+          exit 1
       - name: Clippy
         id: clippy
         continue-on-error: true
@@ -75,7 +78,10 @@ jobs:
 
       - name: Fail on clippy
         if: env.CLIPPY_EXIT != '0'
-        run: exit 1
+        shell: bash
+        run: |
+          echo "::error title=clippy-status::CLIPPY_EXIT=$CLIPPY_EXIT"
+          exit 1
 
       - name: Unit tests
         id: tests
