@@ -2,7 +2,7 @@
 //! GPUI 主线程负责 UI 与托盘事件；1 条后台线程做阻塞式 ureq 轮询。
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use gpui::{
@@ -11,7 +11,7 @@ use gpui::{
     WindowOptions, actions, div, img, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
-use image::{Frame, ImageBuffer};
+use image::Frame;
 use smallvec::SmallVec;
 
 use zteflow::chart::rate_chart;
@@ -229,11 +229,8 @@ impl ZteFlowApp {
     fn process_tray_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut actions = Vec::new();
         if let Some(runtime) = &self.runtime {
-            loop {
-                match runtime.tray.actions.try_recv() {
-                    Ok(action) => actions.push(action),
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                }
+            while let Ok(action) = runtime.tray.actions.try_recv() {
+                actions.push(action);
             }
         }
         for action in actions {
@@ -697,10 +694,10 @@ fn decode_qrcode(bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
     let mut rgba = image::DynamicImage::from_decoder(decoder)
         .ok()?
         .into_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    let frame = Frame::new(ImageBuffer::from(rgba));
+    let frame = Frame::new(rgba);
     Some(Arc::new(gpui::RenderImage::new(SmallVec::from_elem(
         frame, 1,
     ))))

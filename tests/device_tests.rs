@@ -90,10 +90,10 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
     let request_line = lines.next()?.to_string();
     let mut content_length = 0usize;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse().unwrap_or(0);
         }
     }
     while buf.len() < header_end + content_length {
