@@ -373,13 +373,13 @@ pub const QOS_AT_COMMANDS: [&str; 5] = [
 
 /// 解析 WiFi 密码字段：`WPAPSK1_encode` Base64 解码，否则取 `WPAPSK1`。
 pub fn parse_wifi_password(obj: &Value) -> Option<String> {
-    if let Some(encoded) = obj.get("WPAPSK1_encode").and_then(Value::as_str) {
-        if !encoded.trim().is_empty() {
-            return BASE64
-                .decode(encoded.trim())
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok());
-        }
+    if let Some(encoded) = obj.get("WPAPSK1_encode").and_then(Value::as_str)
+        && !encoded.trim().is_empty()
+    {
+        return BASE64
+            .decode(encoded.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
     }
     obj.get("WPAPSK1")
         .and_then(Value::as_str)

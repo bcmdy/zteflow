@@ -5,6 +5,13 @@ use gpui::{
     rgb,
 };
 
+/// 折线图三条线的绘制点：上行、下行、网格。
+type ChartPoints = (
+    Vec<gpui::Point<Pixels>>,
+    Vec<gpui::Point<Pixels>>,
+    Vec<gpui::Point<Pixels>>,
+);
+
 pub const CAPACITY: usize = 60;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -77,11 +84,7 @@ pub fn line_points(
     samples: &[Sample],
     capacity: usize,
     max_rate: u64,
-) -> (
-    Vec<gpui::Point<Pixels>>,
-    Vec<gpui::Point<Pixels>>,
-    Vec<gpui::Point<Pixels>>,
-) {
+) -> ChartPoints {
     let inset = px(4.0);
     let origin = bounds.origin + point(inset, inset);
     let width = (bounds.size.width - inset * 2).max(Pixels::ZERO);
@@ -135,7 +138,7 @@ pub fn rate_chart(buffer: RingBuffer) -> impl Element {
             let max_rate = buffer.max_rate();
             let (tx_points, rx_points, grid) = line_points(bounds, &samples, CAPACITY, max_rate);
 
-            for pair in grid.chunks_exact(2) {
+            for pair in grid.as_chunks::<2>().0 {
                 let mut builder = PathBuilder::stroke(px(1.0));
                 builder.move_to(pair[0]);
                 builder.line_to(pair[1]);
@@ -226,7 +229,7 @@ mod tests {
         assert_eq!(b.max_rate(), 1);
         let bounds = Bounds {
             origin: point(px(0.0), px(0.0)),
-            size: size(px(300.0), px(64.0)),
+            size: gpui::size(px(300.0), px(64.0)),
         };
         let (tx, rx, grid) = line_points(bounds, &[Sample::default()], CAPACITY, b.max_rate());
         assert_eq!(tx.len(), 1);

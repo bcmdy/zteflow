@@ -212,7 +212,7 @@ impl Poller {
     }
 
     fn drain(&mut self, commands: &Receiver<Command>) -> bool {
-        for command in self.pending.drain(..).collect::<Vec<_>>() {
+        for command in std::mem::take(&mut self.pending) {
             if self.apply(command) {
                 return true;
             }
@@ -339,6 +339,7 @@ fn poller_loop(
     }
 }
 /// UI 线程持有的最新状态。
+#[derive(Default)]
 pub struct AppState {
     pub config: AppConfig,
     pub status: Option<Status>,
@@ -353,26 +354,6 @@ pub struct AppState {
     pub show_wifi_password: bool,
     pub qrcode_image: Option<Arc<gpui::RenderImage>>,
     pub consecutive_failures: u32,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            config: AppConfig::default(),
-            status: None,
-            chart: RingBuffer::new(),
-            last_error: None,
-            relogin_hint: false,
-            details: Details::default(),
-            details_expanded: false,
-            hidden: false,
-            settings_open: false,
-            show_password: false,
-            show_wifi_password: false,
-            qrcode_image: None,
-            consecutive_failures: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

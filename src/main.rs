@@ -13,7 +13,6 @@ use gpui::{
 use gpui_platform::application;
 use image::{Frame, ImageBuffer};
 use smallvec::SmallVec;
-use tray_icon::menu::MenuEvent;
 
 use zteflow::chart::rate_chart;
 use zteflow::device::{ApiMode, DEFAULT_BASE};
@@ -299,6 +298,7 @@ impl ZteFlowApp {
             .child(label("设备地址（默认 http://192.168.0.1）"))
             .child(
                 div()
+                    .id("settings-address")
                     .flex()
                     .gap_2()
                     .items_center()
@@ -313,6 +313,7 @@ impl ZteFlowApp {
             .child(label("登录密码（仅存内存，不落盘）"))
             .child(
                 div()
+                    .id("settings-password")
                     .flex()
                     .gap_2()
                     .items_center()
@@ -334,6 +335,7 @@ impl ZteFlowApp {
             .child(label("轮询间隔（1–30 秒，默认 3）"))
             .child(
                 div()
+                    .id("settings-interval")
                     .flex()
                     .gap_2()
                     .items_center()
@@ -517,6 +519,7 @@ impl Render for ZteFlowApp {
             )
             .child(
                 div()
+                    .id("details-toggle")
                     .flex()
                     .justify_between()
                     .items_center()

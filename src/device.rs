@@ -1,7 +1,6 @@
 //! HTTP 客户端：两种接口模式、登录与会话维持、折叠区按需字段。
 //! 使用 ureq 3.6 阻塞式单线程请求，不引入 tokio / reqwest / TLS。
 
-use std::io::Read;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -39,17 +38,10 @@ impl ApiMode {
             ApiMode::Goform => "goform",
         }
     }
-
-    fn resolved(self) -> ResolvedMode {
-        match self {
-            ApiMode::Auto | ApiMode::Reqproc => ResolvedMode::Reqproc,
-            ApiMode::Goform => ResolvedMode::Goform,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvedMode {
+pub enum ResolvedMode {
     Reqproc,
     Goform,
 }
@@ -66,13 +58,6 @@ impl ResolvedMode {
         match self {
             ResolvedMode::Reqproc => "/reqproc/proc_get",
             ResolvedMode::Goform => "/goform/goform_get_cmd_process",
-        }
-    }
-
-    fn other(self) -> Self {
-        match self {
-            ResolvedMode::Reqproc => ResolvedMode::Goform,
-            ResolvedMode::Goform => ResolvedMode::Reqproc,
         }
     }
 }
@@ -357,16 +342,16 @@ impl DeviceClient {
         };
 
         // 主接口一次请求取 SSID1 与 WiFi 密码
-        if let Ok(body) = self.get_cmd(mode, "SSID1,WPAPSK1_encode,WPAPSK1") {
-            if let Ok(obj) = serde_json::from_str::<Value>(&body) {
-                out.ssid = obj
-                    .get("SSID1")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                out.wifi_password = parse_wifi_password(&obj);
-            }
+        if let Ok(body) = self.get_cmd(mode, "SSID1,WPAPSK1_encode,WPAPSK1")
+            && let Ok(obj) = serde_json::from_str::<Value>(&body)
+        {
+            out.ssid = obj
+                .get("SSID1")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            out.wifi_password = parse_wifi_password(&obj);
         }
 
         // CPU / 运存

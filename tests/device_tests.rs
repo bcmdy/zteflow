@@ -12,7 +12,6 @@ use zteflow::parse::{LoginResult, SessionState};
 
 struct MockServer {
     base: String,
-    at_base: String,
     logins: Arc<AtomicUsize>,
     core_gets: Arc<AtomicUsize>,
     details_gets: Arc<AtomicUsize>,
@@ -51,7 +50,6 @@ impl MockServer {
         });
         Self {
             base: format!("http://127.0.0.1:{port}"),
-            at_base: format!("http://127.0.0.1:{at_port}"),
             logins,
             core_gets,
             details_gets,
