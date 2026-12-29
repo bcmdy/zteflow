@@ -29,23 +29,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        id: fmt
-        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Collect diagnostics
+        if: failure()
         shell: bash
-        run: cargo fmt --all -- --check 2>&1 | tee fmt.log
-
-      - name: Upload fmt log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fmt-log-${{ runner.os }}
-          path: fmt.log
-          if-no-files-found: ignore
-          retention-days: 1
-
-      - name: Fail on format
-        if: steps.fmt.outcome == 'failure'
-        run: exit 1
+        run: |
+          cargo fmt --all -- --check > fmt.txt 2>&1 || true
+          echo "=== RUSTFMT DIFF ==="
+          cat fmt.txt
+          echo "=== RUSTC VERSION ==="
+          rustc --version
+          echo "=== CARGO TREE (direct) ==="
+          cargo tree --depth 1 2>&1 | head -60 || true
 
       - name: Clippy (-D warnings) (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
@@ -85,23 +81,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        id: fmt
-        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Collect diagnostics
+        if: failure()
         shell: bash
-        run: cargo fmt --all -- --check 2>&1 | tee fmt.log
-
-      - name: Upload fmt log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fmt-log-${{ runner.os }}
-          path: fmt.log
-          if-no-files-found: ignore
-          retention-days: 1
-
-      - name: Fail on format
-        if: steps.fmt.outcome == 'failure'
-        run: exit 1
+        run: |
+          cargo fmt --all -- --check > fmt.txt 2>&1 || true
+          echo "=== RUSTFMT DIFF ==="
+          cat fmt.txt
+          echo "=== RUSTC VERSION ==="
+          rustc --version
+          echo "=== CARGO TREE (direct) ==="
+          cargo tree --depth 1 2>&1 | head -60 || true
 
       - name: Clippy (-D warnings) (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
