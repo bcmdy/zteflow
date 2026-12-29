@@ -8,7 +8,7 @@ use zteflow::menu::{
     MENU_SPECS, MenuAction, action_from_muda_id, build_tray_menu, muda_id, tray_tooltip,
 };
 use zteflow::model::Indicator;
-use zteflow::platform::ALWAYS_ON_TOP_SUPPORTED;
+use zteflow::platform::WINDOW_EFFECTS_SUPPORTED;
 
 #[test]
 fn menu_contains_required_actions() {
@@ -80,8 +80,8 @@ fn tooltip_reports_status_and_summary() {
     assert_eq!(tray_tooltip(Indicator::Offline, ""), "ZteFlow · 离线");
 }
 
-/// 置顶只在 Windows 上真正实现；其它平台必须返回 false（UI 隐藏入口）。
+/// 置顶与透明度只在 Windows 上真正实现；其它平台必须返回 false（UI 隐藏入口）。
 #[test]
-fn always_on_top_is_windows_only() {
-    assert_eq!(ALWAYS_ON_TOP_SUPPORTED, cfg!(windows));
+fn window_effects_are_windows_only() {
+    assert_eq!(WINDOW_EFFECTS_SUPPORTED, cfg!(windows));
 }

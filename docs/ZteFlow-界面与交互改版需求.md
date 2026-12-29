@@ -332,10 +332,11 @@ Rust 在 Windows 上默认链接 console 子系统，GUI 程序需要显式声�
 | R2 主窗口只保留信息 | ✅ 移除「刷新」「设置」「隐藏到托盘」按钮 |
 | R3 设置/刷新只在托盘菜单 | ✅ 托盘菜单项：`显示 / 隐藏窗口`、`刷新`、`设置`、`置顶`、`退出` |
 | R4 窗口右键菜单 | ✅ 窗口内自绘菜单，与托盘菜单共用 `src/menu.rs` 的 `MENU_SPECS`；**注意 GPUI 的 `on_click` 只响应左键，右键必须用 `on_aux_click`** |
-| R5 无系统标题栏 | ✅ `TitlebarOptions::appears_transparent = true` + `WindowDecorations::Client`，自绘标题区提供置顶/最小化/最大化/关闭 |
+| R5 无系统标题栏 | ✅ `TitlebarOptions::appears_transparent = true` + `WindowDecorations::Client`，自绘标题区**只保留「置顶」与「隐藏」**（已按后续反馈移除最大化与关闭，最大化按钮无法还原故不再提供） |
 | R6 置顶 | ✅ 新增 `src/platform.rs`：Windows 用 `SetWindowPos(HWND_TOPMOST/NOTOPMOST)`；其它平台返回 `false` 并隐藏入口 |
 | R7 整窗可拖动 | ✅ 标题区与内容区 `on_mouse_down(Left)` → `window.start_window_move()`；按钮与菜单项 `stop_propagation()` 避免误触发拖动 |
 | R8 设置独立窗口 | ✅ `SettingsApp` 作为独立窗口，通过通道把配置回传给主窗口 |
+| 透明度调节（追加） | ✅ Windows 用 `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)`，菜单「透明度 +10% / -10%」，范围 20%–100% |
 
 ### 与文档待确认项的取舍
 
@@ -352,3 +353,22 @@ Rust 在 Windows 上默认链接 console 子系统，GUI 程序需要显式声�
 1. **控制台窗口**：Rust 默认链接 console 子系统。
 2. **点击无反应**：GPUI 的 `on_click` 只在 `Stateful` 元素上可靠工作，且只响应左键；右键必须走 `on_aux_click`。首版两个问题叠加导致按钮完全无响应。
 3. **拖动与点击冲突**：整窗 `on_mouse_down` 会吞掉按钮点击，按钮与菜单项需要 `cx.stop_propagation()`。
+
+### 第二轮反馈修正（2026-12-29 20:xx）
+
+用户实测反馈及处理：
+
+| 反馈 | 根因 | 修正 |
+| --- | --- | --- |
+| 标题区「最大化」无法还原、不需要「关闭」 | `window.zoom_window()` 之后再调用会切换状态不可靠；且本工具语义是托盘常驻 | **移除最大化与关闭按钮**，标题区只留「置顶」「隐藏」与透明度百分比显示 |
+| 托盘图标右键菜单弹出但功能无反应 | **关键 bug**：改版时把 `process_tray_actions()` 从 `render()` 移到了 `open_window` 回调的异步任务里，但新任务用 `cx.spawn` + `WindowHandle::update` 拿到的是 `AnyView`，且没有周期性泵；托盘动作进了 `mpsc` 通道却无人消费 | 恢复 **200ms 定时事件泵**，用 `window.spawn` 在窗口上下文中运行：`update_root` 拿 `&mut Window` + `&mut App`，`Entity::update` 拿 `ZteFlowApp`，先处理托盘动作再处理轮询数据。窗口隐藏时定时任务仍唤醒主线程，保证「显示窗口」「退出」可用 |
+| 托盘图标没有退出功能 | `muda` 菜单项回调只投递动作到通道，通道无人消费 → 表现为「没有退出」 | 同上：定时泵消费 `MenuAction::Exit` 并执行 `cx.quit()` |
+| 窗口隐藏后无法显示 | 隐藏窗口后 GPUI 可能停止帧刷新，`render()` 不再被调用；而托盘动作依赖 `render()` 消费 | 定时泵独立于渲染帧运行，隐藏期间仍可处理 `ToggleWindow` → `ShowWindowAsync(SW_RESTORE)` |
+| 增加透明度调节 | 新增需求 | `src/platform.rs::set_window_opacity`，菜单增加「透明度 +10% / -10%」（20%–100%） |
+
+#### 关键技术结论（供后续维护）
+
+1. **不要在 `Render::render()` 中做副作用**：窗口隐藏时 GPUI 不渲染，任何依赖 `render()` 的事件消费都会失效。
+2. **托盘菜单回调不在 GPUI 主线程**：`muda` 的 `MenuEvent::send` 由 Win32 消息触发，只负责把动作写入通道；真正执行必须回到 GPUI 主线程并拿到 `&mut Window`。
+3. **`window.spawn` + `update_root`** 是在 GPUI 0.3.0 中周期性获取窗口上下文的正确方式；`Entity::update` 的闭包签名只有 `(&mut T, &mut Context<T>)`，需要窗口的操作必须放在 `update_root` 回调层。
+4. **GPUI 的 `on_click` 只响应左键**：右键菜单必须挂 `on_aux_click`。

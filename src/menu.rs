@@ -18,6 +18,10 @@ pub enum MenuAction {
     OpenSettings,
     /// 切换窗口置顶
     ToggleAlwaysOnTop,
+    /// 降低透明度（每次 -10%，最低 20%）
+    OpacityDown,
+    /// 提高透明度（每次 +10%，最高 100%）
+    OpacityUp,
     /// 退出进程
     Exit,
 }
@@ -60,6 +64,18 @@ pub const MENU_SPECS: &[MenuSpec] = &[
         checkable: true,
     },
     MenuSpec {
+        action: MenuAction::OpacityUp,
+        label: "透明度 +10%",
+        separator: false,
+        checkable: false,
+    },
+    MenuSpec {
+        action: MenuAction::OpacityDown,
+        label: "透明度 -10%",
+        separator: false,
+        checkable: false,
+    },
+    MenuSpec {
         action: MenuAction::Exit,
         label: "退出",
         separator: true,
@@ -74,6 +90,8 @@ pub fn muda_id(action: MenuAction) -> &'static str {
         MenuAction::Refresh => "zteflow.refresh",
         MenuAction::OpenSettings => "zteflow.settings",
         MenuAction::ToggleAlwaysOnTop => "zteflow.always_on_top",
+        MenuAction::OpacityUp => "zteflow.opacity_up",
+        MenuAction::OpacityDown => "zteflow.opacity_down",
         MenuAction::Exit => "zteflow.exit",
     }
 }

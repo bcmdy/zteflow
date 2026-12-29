@@ -2,13 +2,15 @@
 //!
 //! 交互约定：
 //! - 主窗口只展示信息，不放功能按钮；
-//! - 「设置 / 刷新 / 置顶 / 退出」统一放在右键菜单（托盘图标与窗口内一致）；
-//! - 窗口无系统标题栏，自绘标题区；整窗可拖动。
+//! - 自绘标题区只保留「置顶」与「隐藏」（无最大化 / 关闭）；
+//! - 「设置 / 刷新 / 置顶 / 透明度 / 隐藏 / 退出」统一放在右键菜单（托盘与窗口一致）；
+//! - 窗口任意位置（除按钮外）按下左键可拖动。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use gpui::{
     App, AppContext, AssetSource, Bounds, ClickEvent, Context, FocusHandle, Focusable, ImageSource,
@@ -25,7 +27,10 @@ use zteflow::menu::{MENU_SPECS, MenuAction};
 use zteflow::model::{
     AppConfig, AppState, Command, CoreUpdate, DetailUpdate, Indicator, PollerHandle, spawn_poller,
 };
-use zteflow::platform::{ALWAYS_ON_TOP_SUPPORTED, set_always_on_top, set_window_visible};
+use zteflow::platform::{
+    WINDOW_EFFECTS_SUPPORTED, clamp_opacity, set_always_on_top, set_window_opacity,
+    set_window_visible,
+};
 use zteflow::tray::{TrayHandle, reset_event_handlers};
 
 actions!(zteflow, []);
@@ -52,7 +57,6 @@ struct Runtime {
 /// 窗口内自绘右键菜单的状态。
 #[derive(Default, Clone, Copy)]
 struct ContextMenuState {
-    /// 菜单锚点（窗口逻辑坐标）
     anchor: Option<gpui::Point<gpui::Pixels>>,
 }
 
@@ -73,7 +77,6 @@ struct SettingsApp {
     active_field: SettingsField,
     show_password: bool,
     focus: FocusHandle,
-    /// 保存后把配置回传给主窗口
     saved_tx: std::sync::mpsc::Sender<AppConfig>,
 }
 
@@ -291,7 +294,7 @@ struct ZteFlowApp {
     runtime: Option<Runtime>,
     menu: ContextMenuState,
     always_on_top: bool,
-    maximized: bool,
+    opacity: u8,
     focus: FocusHandle,
     /// 设置窗口保存后回传配置的通道
     settings_rx: Option<Receiver<AppConfig>>,
@@ -304,7 +307,7 @@ impl ZteFlowApp {
             runtime: None,
             menu: ContextMenuState::default(),
             always_on_top: false,
-            maximized: false,
+            opacity: 100,
             focus: cx.focus_handle(),
             settings_rx: None,
         }
@@ -321,10 +324,16 @@ impl ZteFlowApp {
             let tooltip =
                 zteflow::menu::tray_tooltip(self.state.indicator(), &self.state.summary());
             runtime.tray.set_status(self.state.indicator(), &tooltip);
+            runtime.tray.set_always_on_top(self.always_on_top);
         }
     }
 
-    fn drain_channels(&mut self, cx: &mut Context<Self>) {
+    /// 处理所有异步来源的更新与菜单动作。
+    /// 由定时泵在窗口上下文里调用，绝不在 `render()` 中做副作用。
+    /// 处理异步数据更新（轮询结果、详情、设置回传）。
+    ///
+    /// 由定时泵在 GPUI 主线程调用，绝不在 `render()` 里做副作用。
+    fn pump_data(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         if let Some(runtime) = &self.runtime {
             while let Ok(update) = runtime.core_rx.try_recv() {
@@ -345,7 +354,11 @@ impl ZteFlowApp {
                 latest = Some(config);
             }
             if let Some(config) = latest {
-                self.apply_settings(config, cx);
+                self.state.config = config;
+                self.state.status = None;
+                self.state.chart.clear();
+                self.state.last_error = None;
+                self.start_poller(cx);
                 changed = true;
             }
         }
@@ -353,6 +366,17 @@ impl ZteFlowApp {
             self.sync_tray();
             cx.notify();
         }
+    }
+
+    /// 取出待处理的托盘菜单动作。
+    fn take_tray_actions(&mut self) -> Vec<MenuAction> {
+        let mut actions = Vec::new();
+        if let Some(runtime) = &self.runtime {
+            while let Ok(action) = runtime.tray.actions.try_recv() {
+                actions.push(action);
+            }
+        }
+        actions
     }
 
     fn start_poller(&mut self, cx: &mut Context<Self>) {
@@ -387,6 +411,11 @@ impl ZteFlowApp {
         if self.state.hidden {
             self.state.hidden = false;
             set_window_visible(window, true);
+            // 显示后重新应用置顶与透明度，避免隐藏期间系统重置
+            if WINDOW_EFFECTS_SUPPORTED {
+                set_always_on_top(window, self.always_on_top);
+                set_window_opacity(window, self.opacity);
+            }
             window.activate_window();
             self.command(Command::SetHidden(false));
         } else {
@@ -403,8 +432,8 @@ impl ZteFlowApp {
     fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         set_window_visible(window, false);
         self.state.hidden = true;
-        self.menu.anchor = None;
         self.state.chart.clear();
+        self.menu.anchor = None;
         self.command(Command::SetHidden(true));
         self.command(Command::SetDetailsExpanded(false));
         cx.notify();
@@ -434,13 +463,17 @@ impl ZteFlowApp {
         .detach_and_log_err(cx);
     }
 
-    /// 应用设置窗口回传的配置。
-    fn apply_settings(&mut self, config: AppConfig, cx: &mut Context<Self>) {
-        self.state.config = config;
-        self.state.status = None;
-        self.state.chart.clear();
-        self.state.last_error = None;
-        self.start_poller(cx);
+    fn adjust_opacity(&mut self, window: &mut Window, delta: i16, cx: &mut Context<Self>) {
+        if !WINDOW_EFFECTS_SUPPORTED {
+            return;
+        }
+        let next = clamp_opacity((self.opacity as i16 + delta).clamp(0, 255) as u8);
+        if next == self.opacity {
+            return;
+        }
+        self.opacity = next;
+        set_window_opacity(window, next);
+        cx.notify();
     }
 
     fn apply_menu_action(
@@ -449,17 +482,25 @@ impl ZteFlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Context<T> 通过 Deref 拿到 &mut App，下面各分支按需使用。
         match action {
             MenuAction::ToggleWindow => self.toggle_window(window, cx),
             MenuAction::Refresh => self.command(Command::RefreshNow),
             MenuAction::OpenSettings => {
-                self.open_settings(cx);
+                // Context<T> 解引用为 &mut App
+                let app: &mut App = cx;
+                self.open_settings(app);
             }
             MenuAction::ToggleAlwaysOnTop => {
-                self.always_on_top = !self.always_on_top;
-                set_always_on_top(window, self.always_on_top);
-                cx.notify();
+                if WINDOW_EFFECTS_SUPPORTED {
+                    self.always_on_top = !self.always_on_top;
+                    set_always_on_top(window, self.always_on_top);
+                    self.sync_tray();
+                    cx.notify();
+                }
             }
+            MenuAction::OpacityUp => self.adjust_opacity(window, 10, cx),
+            MenuAction::OpacityDown => self.adjust_opacity(window, -10, cx),
             MenuAction::Exit => {
                 self.command(Command::Stop);
                 cx.quit();
@@ -467,22 +508,10 @@ impl ZteFlowApp {
         }
     }
 
-    fn process_tray_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut actions = Vec::new();
-        if let Some(runtime) = &self.runtime {
-            while let Ok(action) = runtime.tray.actions.try_recv() {
-                actions.push(action);
-            }
-        }
-        for action in actions {
-            self.apply_menu_action(action, window, cx);
-        }
-    }
-
-    /// 自绘标题区：标题 + 置顶 / 最小化 / 最大化 / 关闭。
+    /// 自绘标题区：只保留「置顶」与「隐藏」。
     fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let always_on_top = self.always_on_top;
-        let maximized = self.maximized;
+        let opacity = self.opacity;
 
         div()
             .id("titlebar")
@@ -510,7 +539,7 @@ impl ZteFlowApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(ALWAYS_ON_TOP_SUPPORTED, |d| {
+                    .when(WINDOW_EFFECTS_SUPPORTED, |d| {
                         d.child(titlebar_button(
                             if always_on_top {
                                 "置顶 ✓"
@@ -526,25 +555,17 @@ impl ZteFlowApp {
                         ))
                     })
                     .child(titlebar_button(
-                        "最小",
-                        cx.listener(|_, _, window, _| {
-                            window.minimize_window();
-                        }),
-                    ))
-                    .child(titlebar_button(
-                        if maximized { "还原" } else { "最大化" },
-                        cx.listener(|this, _, window, cx| {
-                            this.maximized = !this.maximized;
-                            window.zoom_window();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(titlebar_button(
-                        "关闭",
+                        "隐藏",
                         cx.listener(|this, _, window, cx| {
                             this.hide_to_tray(window, cx);
                         }),
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8B98A9))
+                            .child(format!("{opacity}%")),
+                    ),
             )
     }
 
@@ -565,6 +586,9 @@ impl ZteFlowApp {
                 );
                 continue;
             }
+            if spec.checkable && !WINDOW_EFFECTS_SUPPORTED {
+                continue;
+            }
             let action = spec.action;
             let label = spec.label;
             let checked = spec.checkable && always_on_top;
@@ -579,6 +603,8 @@ impl ZteFlowApp {
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x344255)))
+                    // 阻止冒泡：避免触发内容区拖动
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.menu.anchor = None;
                         this.apply_menu_action(action, window, cx);
@@ -616,10 +642,7 @@ impl Focusable for ZteFlowApp {
 }
 
 impl Render for ZteFlowApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.drain_channels(cx);
-        self.process_tray_actions(window, cx);
-
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let indicator = self.state.indicator();
         let menu_open = self.menu.anchor.is_some();
 
@@ -638,7 +661,6 @@ impl Render for ZteFlowApp {
                     cx.notify();
                 }
             }))
-            // 左键点击空白处关闭菜单
             .on_click(cx.listener(|this, _, _, cx| {
                 this.menu.anchor = None;
                 cx.notify();
@@ -655,7 +677,6 @@ impl Render for ZteFlowApp {
             .flex_1()
             .overflow_y_scroll()
             .on_mouse_down(MouseButton::Left, |_, window, _| {
-                // 内容区整体可拖动窗口
                 window.start_window_move();
             });
 
@@ -826,6 +847,7 @@ fn button(
         .text_color(rgb(0xE6EDF3))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0x344255)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .child(text)
 }
@@ -843,6 +865,7 @@ fn titlebar_button(
         .text_color(rgb(0xE6EDF3))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0x344255)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .child(text)
 }
@@ -907,24 +930,67 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("ZteFlow".into()),
-                        // 自绘标题栏：不显示系统最小化 / 最大化 / 关闭按钮
                         appears_transparent: true,
                         ..Default::default()
                     }),
-                    // Linux 走客户端装饰，避免系统标题栏
                     window_decorations: Some(WindowDecorations::Client),
                     show: true,
                     focus: true,
                     ..Default::default()
                 },
                 |window, cx| {
-                    // 系统关闭请求（Alt+F4 等）同样只隐藏到托盘，保持常驻语义
+                    // 系统关闭请求（Alt+F4 等）只隐藏到托盘
                     window.on_window_should_close(cx, |window, _| {
                         set_window_visible(window, false);
                         false
                     });
                     let app = cx.new(|cx| ZteFlowApp::new(cx));
                     app.update(cx, |app, cx| app.start_poller(cx));
+
+                    // 定时事件泵：托盘菜单、轮询数据、设置回传都在 GPUI 主线程处理。
+                    // 窗口隐藏时 GPUI 可能降低/暂停帧刷新，但定时任务仍会唤醒主线程，
+                    // 因此「显示窗口」「退出」等托盘菜单动作始终有效。
+                    window
+                        .spawn(cx, async move |window_cx| {
+                            loop {
+                                window_cx
+                                    .background_executor()
+                                    .timer(Duration::from_millis(200))
+                                    .await;
+                                // update_root 的闭包能拿到 &mut Window 与 &mut App；
+                                // Entity::update 的闭包只有 (&mut T, &mut Context<T>)，
+                                // 因此窗口相关操作（托盘菜单）放在 update_root 层，
+                                // 纯数据处理放进 Entity::update 层。
+                                let alive = window_cx
+                                    .update_root(|_, window, cx| {
+                                        let Some(Some(entity)) = window.root::<ZteFlowApp>() else {
+                                            return false;
+                                        };
+                                        // Entity::update 的闭包签名是 (&mut T, &mut Context<T>)。
+                                        // 先取出托盘动作，再在有窗口上下文的地方执行。
+                                        let actions =
+                                            entity.update(cx, |app, _| app.take_tray_actions());
+                                        if !actions.is_empty() {
+                                            entity.update(cx, |app, app_cx| {
+                                                for action in actions {
+                                                    app.apply_menu_action(action, window, app_cx);
+                                                }
+                                            });
+                                        }
+                                        // 再处理纯数据更新
+                                        entity.update(cx, |app, app_cx| {
+                                            app.pump_data(app_cx);
+                                        });
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                if !alive {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+
                     app
                 },
             )
