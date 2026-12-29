@@ -41,9 +41,10 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo fmt --all -- --check 2>&1 | tee fmt.log
           echo "${PIPESTATUS[0]}" > fmt.exit
+          exit 0
 
       - name: Apply rustfmt
         if: always()
@@ -67,27 +68,30 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
           echo "${PIPESTATUS[0]}" > clippy.exit
+          exit 0
 
       - name: Unit tests
         id: tests
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo test --all-targets 2>&1 | tee test.log
           echo "${PIPESTATUS[0]}" > test.exit
+          exit 0
 
       - name: Release build
         id: build
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo build --release 2>&1 | tee build.log
           echo "${PIPESTATUS[0]}" > build.exit
+          exit 0
 
       - name: Publish diagnostics branch
         if: always()
@@ -189,36 +193,40 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo fmt --all -- --check 2>&1 | tee fmt.log
           echo "${PIPESTATUS[0]}" > fmt.exit
+          exit 0
 
       - name: Clippy
         id: clippy
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
           echo "${PIPESTATUS[0]}" > clippy.exit
+          exit 0
 
       - name: Unit tests
         id: tests
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo test --all-targets 2>&1 | tee test.log
           echo "${PIPESTATUS[0]}" > test.exit
+          exit 0
 
       - name: Release build
         id: build
         continue-on-error: true
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cargo build --release 2>&1 | tee build.log
           echo "${PIPESTATUS[0]}" > build.exit
+          exit 0
 
       - name: Publish diagnostics branch
         if: always()
