@@ -41,10 +41,10 @@ jobs:
         if: env.FMT_EXIT != '0'
         shell: bash
         run: |
-          python3 - <<'PY'
+          python3 -u - <<'PY'
           import urllib.parse
           lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
+          for i, line in enumerate(lines[:400]):
               msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
               print(f"::error title=rustfmt-{i:02d}::{msg}")
           PY
@@ -94,10 +94,10 @@ jobs:
         if: env.FMT_EXIT != '0'
         shell: bash
         run: |
-          python3 - <<'PY'
+          python3 -u - <<'PY'
           import urllib.parse
           lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
+          for i, line in enumerate(lines[:400]):
               msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
               print(f"::error title=rustfmt-{i:02d}::{msg}")
           PY
