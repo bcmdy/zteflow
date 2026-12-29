@@ -33,7 +33,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        run: cargo fmt --all -- --check
+        id: fmt
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fmt --all -- --check 2>&1 | tee fmt.log
+          echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: Publish rustfmt diff
+        if: env.FMT_EXIT != '0'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html, urllib.parse
+          lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
+          print('::group::RUSTFMT DIFF')
+          for line in lines[:300]:
+              print(html.escape(line))
+          print('::endgroup::')
+          for i, line in enumerate(lines[:300]):
+              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
+              print(f"::error title=rustfmt-{i:03d}::{msg}")
+          PY
+
+      - name: Fail on format
+        if: env.FMT_EXIT != '0'
+        shell: bash
+        run: exit 1
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -64,7 +91,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        run: cargo fmt --all -- --check
+        id: fmt
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo fmt --all -- --check 2>&1 | tee fmt.log
+          echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: Publish rustfmt diff
+        if: env.FMT_EXIT != '0'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html, urllib.parse
+          lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
+          print('::group::RUSTFMT DIFF')
+          for line in lines[:300]:
+              print(html.escape(line))
+          print('::endgroup::')
+          for i, line in enumerate(lines[:300]):
+              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
+              print(f"::error title=rustfmt-{i:03d}::{msg}")
+          PY
+
+      - name: Fail on format
+        if: env.FMT_EXIT != '0'
+        shell: bash
+        run: exit 1
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
