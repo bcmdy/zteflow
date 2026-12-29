@@ -1,3 +1,72 @@
+# ZteFlow — 中兴随身 WiFi 低占用系统托盘流量监控
+
+> 常驻系统托盘的流量小工具：自己维持登录态，轮询中兴微随身 WiFi 的 Web 接口，
+> 显示实时速率、本次/本月流量、在线时长，并用内存环形缓冲绘制实时折线图。
+> 纯 Rust + GPUI（极简档），单文件静态二进制，无 tokio / reqwest / Electron。
+
+[![CI](https://github.com/bcmdy/zteflow/actions/workflows/ci.yml/badge.svg)](https://github.com/bcmdy/zteflow/actions/workflows/ci.yml)
+
+## 功能
+
+| 能力 | 说明 |
+| --- | --- |
+| 系统托盘常驻 | 启动后只显示托盘图标（绿=在线 / 黄=重登中 / 红=离线），不弹主窗口 |
+| 托盘交互 | 左键切换窗口显示/隐藏；右键菜单「显示 / 隐藏窗口 / 刷新 / 设置 / 退出」 |
+| 关闭窗口 | 仅隐藏到托盘，进程继续运行；只有「退出」才结束进程 |
+| 自动维持登录 | 会话过期自动重新登录，最多 2 次；密码错误立即停止重试（防设备端 5 次锁定） |
+| 两种接口模式 | 自动先试 `reqproc`（F32 Pro / U10L），失败再试 `goform`（U15），成功后记住 |
+| 实时折线图 | 内存内 60 点环形缓冲（默认 3 秒一采 ≈ 最近 3 分钟），不落盘 |
+| 折叠设备详情 | 展开后才请求 SSID / WiFi 密码 / CPU / 运存 / 频段 / QCI / 二维码，折叠即停止轮询 |
+| 低占用 | 1 条后台轮询线程 + GPUI 主线程；核心轮询 3 秒；隐藏到托盘时降频到 ≥10 秒 |
+
+## 使用
+
+1. 在 Actions 页下载 `zteflow-windows`（`zteflow.exe`）或 `zteflow-linux`（`zteflow`）构件。
+2. 运行后从系统托盘图标右键 →「设置」。
+3. 填写设备地址（默认 `http://192.168.0.1`）与登录密码，保存。
+4. 左键托盘图标打开主窗口查看流量；右键菜单可刷新、设置或退出。
+
+> 密码仅保存在进程内存中，不写入磁盘。
+
+## 从源码构建
+
+```sh
+git clone https://github.com/bcmdy/zteflow.git
+cd zteflow
+cargo build --release
+# Linux 需要 GPUI 的系统依赖：
+#   sudo apt install build-essential pkg-config libfontconfig-dev #     libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+```
+
+## 开发与测试
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+测试覆盖：字段解析与单位换算、限额百分比、频段/QCI/WiFi 密码解析、60 点环形缓冲、
+退避时序，以及用本地 mock HTTP server 验证两种接口模式、会话过期自动重登与防锁保护。
+
+## 项目结构
+
+```text
+src/
+├── lib.rs        # 库目标（供集成测试引用）
+├── main.rs       # GUI 组装：窗口、托盘事件、设置面板
+├── device.rs     # ureq 客户端：两种接口模式、登录/重登、折叠区按需字段
+├── parse.rs      # 纯函数：JSON 解析、单位换算、频段/QCI/系统状态
+├── chart.rs      # 内存环形缓冲 + GPUI 自绘折线图
+├── model.rs      # 状态模型、后台轮询线程与退避策略
+└── tray.rs       # tray-icon 封装：状态色图标、tooltip、右键菜单
+```
+
+---
+
+<details>
+<summary>原始需求与实施文档（存档）</summary>
+
 # ZteFlow — 中兴随身 WiFi 流量监控小工具 需求与实施文档
 
 > 英文项目名：**ZteFlow**（二进制 / 仓库名建议 `zteflow`）
@@ -622,3 +691,5 @@ fn poll_once(...) -> Result<Status, DeviceError> {
 | U15 接口路径与登录 | `D:\WIFI\zxic-smsims-kit\U15\stock\web\js\service.js` |
 | 会话过期跳登录 | `...\F32pro\stock\web\js\login.js` `gotoLogin()` |
 | `HAS_LOGIN` / `PASSWORD_ENCODE` / `MAX_LOGIN_COUNT` / `WIFI_SUPPORT_QR_CODE` | `...\{F32pro,U10L,U15}\stock\web\js\config\config.js` |
+
+</details>
