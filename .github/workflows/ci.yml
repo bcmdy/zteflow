@@ -37,14 +37,14 @@ jobs:
           cargo fmt --all -- --check 2>&1 | tee fmt.log
           echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
-      - name: Publish rustfmt annotations
+      - name: Publish rustfmt full diff
         if: env.FMT_EXIT != '0'
         shell: bash
         run: |
           python3 - <<'PY'
           import urllib.parse
           lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:80]):
+          for i, line in enumerate(lines[:160]):
               msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
               print(f"::error title=rustfmt-{i:02d}::{msg}")
           PY
@@ -90,14 +90,14 @@ jobs:
           cargo fmt --all -- --check 2>&1 | tee fmt.log
           echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
-      - name: Publish rustfmt annotations
+      - name: Publish rustfmt full diff
         if: env.FMT_EXIT != '0'
         shell: bash
         run: |
           python3 - <<'PY'
           import urllib.parse
           lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:80]):
+          for i, line in enumerate(lines[:160]):
               msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
               print(f"::error title=rustfmt-{i:02d}::{msg}")
           PY
