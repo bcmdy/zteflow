@@ -288,7 +288,8 @@ impl DeviceClient {
             None => {
                 // 自动模式：先试 reqproc，再试 goform。
                 self.login()?;
-                self.resolved.ok_or(DeviceError::AuthFailed(LoginResult::Failed))?
+                self.resolved
+                    .ok_or(DeviceError::AuthFailed(LoginResult::Failed))?
             }
         };
         if !self.logged_in {
