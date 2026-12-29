@@ -29,108 +29,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        id: fmt
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo fmt --all -- --check 2>&1 | tee fmt.log
-          echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
-
-      - name: Publish rustfmt full diff
-        if: env.FMT_EXIT != '0'
-        shell: bash
-        run: |
-          python3 -u - <<'PY'
-          import urllib.parse
-          lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:400]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=rustfmt-{i:02d}::{msg}")
-          PY
-
-      - name: Fail on format
-        if: env.FMT_EXIT != '0'
-        shell: bash
-        run: exit 1
+        run: cargo fmt --all -- --check
 
       - name: Clippy
-        id: clippy
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
-          echo "CLIPPY_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
-
-      - name: Publish clippy annotations
-        if: env.CLIPPY_EXIT != '0'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import urllib.parse
-          lines = open('clippy.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=clippy-{i:03d}::{msg}")
-          PY
-
-      - name: Fail on clippy
-        if: env.CLIPPY_EXIT != '0'
-        shell: bash
-        run: exit 1
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
-        id: tests
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --all-targets 2>&1 | tee test.log
-          echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
-
-      - name: Publish test annotations
-        if: env.TEST_EXIT != '0'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import urllib.parse
-          lines = open('test.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=test-{i:03d}::{msg}")
-          PY
-
-      - name: Fail on tests
-        if: env.TEST_EXIT != '0'
-        shell: bash
-        run: exit 1
+        run: cargo test --all-targets
 
       - name: Release build
-        id: build
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo build --release 2>&1 | tee build.log
-          echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+        run: cargo build --release
 
-      - name: Publish build annotations
-        if: env.BUILD_EXIT != '0'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import urllib.parse
-          lines = open('build.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=build-{i:03d}::{msg}")
-          PY
-
-      - name: Fail on build
-        if: env.BUILD_EXIT != '0'
-        shell: bash
-        run: exit 1
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -151,108 +60,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check format
-        id: fmt
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo fmt --all -- --check 2>&1 | tee fmt.log
-          echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
-
-      - name: Publish rustfmt full diff
-        if: env.FMT_EXIT != '0'
-        shell: bash
-        run: |
-          python3 -u - <<'PY'
-          import urllib.parse
-          lines = open('fmt.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:400]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=rustfmt-{i:02d}::{msg}")
-          PY
-
-      - name: Fail on format
-        if: env.FMT_EXIT != '0'
-        shell: bash
-        run: exit 1
+        run: cargo fmt --all -- --check
 
       - name: Clippy
-        id: clippy
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
-          echo "CLIPPY_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
-
-      - name: Publish clippy annotations
-        if: env.CLIPPY_EXIT != '0'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import urllib.parse
-          lines = open('clippy.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=clippy-{i:03d}::{msg}")
-          PY
-
-      - name: Fail on clippy
-        if: env.CLIPPY_EXIT != '0'
-        shell: bash
-        run: exit 1
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
-        id: tests
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --all-targets 2>&1 | tee test.log
-          echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
-
-      - name: Publish test annotations
-        if: env.TEST_EXIT != '0'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import urllib.parse
-          lines = open('test.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=test-{i:03d}::{msg}")
-          PY
-
-      - name: Fail on tests
-        if: env.TEST_EXIT != '0'
-        shell: bash
-        run: exit 1
+        run: cargo test --all-targets
 
       - name: Release build
-        id: build
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo build --release 2>&1 | tee build.log
-          echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+        run: cargo build --release
 
-      - name: Publish build annotations
-        if: env.BUILD_EXIT != '0'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import urllib.parse
-          lines = open('build.log', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:160]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=build-{i:03d}::{msg}")
-          PY
-
-      - name: Fail on build
-        if: env.BUILD_EXIT != '0'
-        shell: bash
-        run: exit 1
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
