@@ -1,34 +1,26 @@
 //! ZteFlow — 中兴随身 WiFi 低占用系统托盘流量监控。
 //! GPUI 主线程负责 UI 与托盘事件；1 条后台线程做阻塞式 ureq 轮询。
 
-mod chart;
-mod device;
-mod model;
-mod parse;
-mod tray;
-
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     App, AppContext, AssetSource, Bounds, ClickEvent, Context, FocusHandle, Focusable, ImageSource,
-    KeyDownEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    actions, div, img, prelude::*, px, rgb, size,
+    InteractiveElement, KeyDownEvent, Render, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, div, img, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use image::{Frame, ImageBuffer};
-use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use smallvec::SmallVec;
 use tray_icon::menu::MenuEvent;
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, ShowWindowAsync};
 
-use crate::chart::rate_chart;
-use crate::device::{ApiMode, DEFAULT_BASE};
-use crate::model::{
+use zteflow::chart::rate_chart;
+use zteflow::device::{ApiMode, DEFAULT_BASE};
+use zteflow::model::{
     AppConfig, AppState, Command, CoreUpdate, DetailUpdate, Indicator, PollerHandle, spawn_poller,
 };
-use crate::tray::{TrayAction, TrayHandle};
+use zteflow::tray::{TrayAction, TrayHandle};
 
 actions!(zteflow, []);
 
@@ -133,7 +125,7 @@ impl ZteFlowApp {
                 Ok(tray) => tray,
                 Err(err) => {
                     eprintln!("ZteFlow 托盘初始化失败: {err}");
-                    cx.update(|app| app.quit());
+                    cx.quit();
                     return;
                 }
             };
@@ -168,6 +160,8 @@ impl ZteFlowApp {
     fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         show_win32_window(window, false);
+        #[cfg(not(windows))]
+        let _ = window;
         self.state.hidden = true;
         self.state.chart.clear();
         self.command(Command::SetHidden(true));
@@ -744,7 +738,7 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.on_window_should_close(cx, |_, _, _| false);
+                    window.on_window_should_close(cx, |_, _| false);
                     let app = cx.new(|cx| ZteFlowApp::new(cx));
                     app.update(cx, |app, cx| app.start_poller(cx));
                     let weak = app.downgrade();
@@ -759,8 +753,7 @@ fn main() {
                                         app.drain_channels(cx);
                                     })
                                     .is_ok()
-                                })
-                                .unwrap_or(false);
+                                });
                             if !alive {
                                 break;
                             }
@@ -772,10 +765,9 @@ fn main() {
             )
             .detach_and_log_err(cx);
 
-            cx.on_app_quit(|| {
+            cx.on_app_quit(|_cx| {
                 Box::pin(async move {
-                    tray::TrayIconEvent::set_event_handler(None);
-                    MenuEvent::set_event_handler(None);
+                    zteflow::tray::reset_event_handlers();
                 })
             })
             .detach();

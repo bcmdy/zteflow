@@ -1,7 +1,7 @@
 //! 内存中的实时速率折线图：固定 60 点环形缓冲 + GPUI 自绘（无图表库、不落盘）。
 
 use gpui::{
-    App, Bounds, Context, PathBuilder, Pixels, Render, Window, canvas, div, point, prelude::*, px,
+    Bounds, Context, Hsla, PathBuilder, Pixels, Render, Window, canvas, div, point, prelude::*, px,
     rgb, size,
 };
 
@@ -87,7 +87,8 @@ pub fn line_points(
     let width = (bounds.size.width - inset * 2).max(Pixels::ZERO);
     let height = (bounds.size.height - inset * 2).max(Pixels::ZERO);
     let denom = (capacity.saturating_sub(1)).max(1) as f32;
-    let scale = height.0 / (max_rate.max(1) as f32);
+    let height_px: f32 = height.into();
+    let scale = height_px / (max_rate.max(1) as f32);
 
     let mut tx_points = Vec::with_capacity(samples.len());
     let mut rx_points = Vec::with_capacity(samples.len());
@@ -109,7 +110,7 @@ pub fn line_points(
     (tx_points, rx_points, grid)
 }
 
-fn paint_series(window: &mut Window, points: &[gpui::Point<Pixels>], color: gpui::Hsla) {
+fn paint_series(window: &mut Window, points: &[gpui::Point<Pixels>], color: Hsla) {
     if points.len() < 2 {
         return;
     }
@@ -142,8 +143,8 @@ pub fn rate_chart(buffer: RingBuffer) -> impl Element {
                     window.paint_path(path, rgb(0x303840));
                 }
             }
-            paint_series(window, &tx_points, rgb(0xF59E0B));
-            paint_series(window, &rx_points, rgb(0x3B82F6));
+            paint_series(window, &tx_points, Hsla::from(rgb(0xF59E0B)));
+            paint_series(window, &rx_points, Hsla::from(rgb(0x3B82F6)));
         },
     )
     .w_full()
@@ -231,7 +232,8 @@ mod tests {
         assert_eq!(tx.len(), 1);
         assert_eq!(rx.len(), 1);
         assert_eq!(grid.len(), 6);
-        assert!(tx[0].y.is_finite());
+        let y: f32 = tx[0].y.into();
+        assert!(y.is_finite());
     }
 
     #[test]

@@ -90,7 +90,7 @@ pub fn next_delay(base_secs: u64, hidden: bool, consecutive_failures: u32) -> Du
         return Duration::from_secs(effective);
     }
     let exponent = consecutive_failures.saturating_sub(1).min(4);
-    let backoff = 1u64.saturating_shl(exponent).min(15);
+    let backoff = 1u64.checked_shl(exponent).unwrap_or(u64::MAX).min(15);
     Duration::from_secs(effective.max(backoff))
 }
 
@@ -423,8 +423,8 @@ impl AppState {
     }
 
     pub fn apply_detail_update(&mut self, update: DetailUpdate) {
-        if let DetailUpdate::Loaded(details) = update {
-            self.details = details;
+        match update {
+            DetailUpdate::Loaded(details) => self.details = details,
         }
     }
 

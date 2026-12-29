@@ -92,8 +92,8 @@ pub fn create_tray() -> Result<TrayHandle, String> {
             let _ = tray_tx.send(TrayAction::ToggleWindow);
         }
     }));
-    MenuEvent::set_event_handler(Some(move |event| {
-        let action = match event.id.0.as_str() {
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let action = match event.id().0.as_str() {
             MENU_TOGGLE => Some(TrayAction::ToggleWindow),
             MENU_REFRESH => Some(TrayAction::Refresh),
             MENU_SETTINGS => Some(TrayAction::OpenSettings),
@@ -116,4 +116,10 @@ impl TrayHandle {
         let _ = self._icon.set_icon(Some(rgba_icon(indicator)));
         let _ = self._icon.set_tooltip(Some(tooltip));
     }
+}
+
+/// 退出时清理托盘事件回调，避免进程结束后仍有 handler 引用。
+pub fn reset_event_handlers() {
+    TrayIconEvent::set_event_handler(None);
+    MenuEvent::set_event_handler(None);
 }

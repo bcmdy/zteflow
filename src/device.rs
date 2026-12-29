@@ -9,7 +9,7 @@ use serde_json::Value;
 use ureq::Agent;
 
 use crate::parse::{
-    CORE_FIELDS, CellInfo, LoginResult, QOS_AT_COMMANDS, QoS, SessionState, Status, SysStat,
+    CORE_FIELDS, CellInfo, LoginResult, QoS, SessionState, Status, SysStat, field_u64,
     format_percent, is_logged_in, parse_cell, parse_login_result, parse_qci, parse_status,
     parse_sysstat, parse_wifi_password,
 };
@@ -196,11 +196,11 @@ impl DeviceClient {
                 res.status().as_u16()
             )));
         }
-        let mut buf = Vec::new();
-        res.body_mut()
+        let buf = res
+            .body_mut()
             .with_config()
             .limit(MAX_TEXT_BYTES)
-            .read_to_end(&mut buf)
+            .read_to_vec()
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         String::from_utf8(buf).map_err(|_| DeviceError::InvalidResponse)
     }
@@ -220,13 +220,11 @@ impl DeviceClient {
                 res.status().as_u16()
             )));
         }
-        let mut buf = Vec::new();
         res.body_mut()
             .with_config()
             .limit(MAX_QR_BYTES)
-            .read_to_end(&mut buf)
-            .map_err(|e| DeviceError::Network(e.to_string()))?;
-        Ok(buf)
+            .read_to_vec()
+            .map_err(|e| DeviceError::Network(e.to_string()))
     }
 
     fn post_login(&self, mode: ResolvedMode) -> Result<LoginResult, DeviceError> {
@@ -238,11 +236,11 @@ impl DeviceClient {
             .content_type("application/x-www-form-urlencoded")
             .send(body)
             .map_err(|e| DeviceError::Network(e.to_string()))?;
-        let mut buf = Vec::new();
-        res.body_mut()
+        let buf = res
+            .body_mut()
             .with_config()
             .limit(MAX_TEXT_BYTES)
-            .read_to_end(&mut buf)
+            .read_to_vec()
             .map_err(|e| DeviceError::Network(e.to_string()))?;
         let text = String::from_utf8_lossy(&buf);
         Ok(parse_login_result(&text))
