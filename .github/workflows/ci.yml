@@ -11,12 +11,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-
 jobs:
   linux:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -46,6 +45,11 @@ jobs:
           cargo fmt --all -- --check 2>&1 | tee fmt.log
           echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
+      - name: Apply rustfmt
+        if: always()
+        shell: bash
+        run: cargo fmt --all
+
       - name: Clippy
         id: clippy
         continue-on-error: true
@@ -73,6 +77,31 @@ jobs:
           cargo build --release 2>&1 | tee build.log
           echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
+      - name: Publish diagnostics branch
+        if: always()
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ci-diagnostics
+          {
+            echo "# exit codes"
+            echo "fmt=${FMT_EXIT:-skipped} clippy=${CLIPPY_EXIT:-skipped} test=${TEST_EXIT:-skipped} build=${BUILD_EXIT:-skipped}"
+            for f in fmt clippy test build; do
+              echo
+              echo "===== $f ====="
+              cat "$f.log" 2>/dev/null || echo "(no $f.log)"
+            done
+            echo
+            echo "===== release dir ====="
+            ls -l target/release 2>/dev/null || echo "(no target/release)"
+          } > ci-diagnostics/linux.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A src tests ci-diagnostics
+          git commit -m "ci: linux diagnostics + rustfmt" || true
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci/linux-diagnostics
+
       - name: Job summary
         if: always()
         shell: bash
@@ -87,19 +116,25 @@ jobs:
             echo "| test | ${TEST_EXIT:-skipped} |"
             echo "| build | ${BUILD_EXIT:-skipped} |"
             echo
-            echo "### release artifacts"
+            echo "### fmt diff"
             echo '```'
-            ls -l target/release/zteflow 2>&1 || echo "(missing target/release/zteflow)"
+            head -c 4000 fmt.log 2>/dev/null || echo "(no fmt.log)"
             echo '```'
-            for f in fmt clippy test build; do
-              if [ -s "$f.log" ]; then
-                echo
-                echo "### $f output"
-                echo '```'
-                tail -n 120 "$f.log"
-                echo '```'
-              fi
-            done
+            echo
+            echo "### clippy"
+            echo '```'
+            head -c 4000 clippy.log 2>/dev/null || echo "(no clippy.log)"
+            echo '```'
+            echo
+            echo "### test"
+            echo '```'
+            head -c 4000 test.log 2>/dev/null || echo "(no test.log)"
+            echo '```'
+            echo
+            echo "### build"
+            echo '```'
+            head -c 4000 build.log 2>/dev/null || echo "(no build.log)"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail on errors
@@ -117,6 +152,8 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -163,6 +200,31 @@ jobs:
           cargo build --release 2>&1 | tee build.log
           echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
+      - name: Publish diagnostics branch
+        if: always()
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ci-diagnostics
+          {
+            echo "# exit codes"
+            echo "fmt=${FMT_EXIT:-skipped} clippy=${CLIPPY_EXIT:-skipped} test=${TEST_EXIT:-skipped} build=${BUILD_EXIT:-skipped}"
+            for f in fmt clippy test build; do
+              echo
+              echo "===== $f ====="
+              cat "$f.log" 2>/dev/null || echo "(no $f.log)"
+            done
+            echo
+            echo "===== release dir ====="
+            ls -l target/release 2>/dev/null || echo "(no target/release)"
+          } > ci-diagnostics/windows.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A ci-diagnostics
+          git commit -m "ci: windows diagnostics" || true
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:ci/windows-diagnostics
+
       - name: Job summary
         if: always()
         shell: bash
@@ -177,19 +239,25 @@ jobs:
             echo "| test | ${TEST_EXIT:-skipped} |"
             echo "| build | ${BUILD_EXIT:-skipped} |"
             echo
-            echo "### release artifacts"
+            echo "### fmt diff"
             echo '```'
-            ls -l target/release/zteflow.exe 2>&1 || echo "(missing target/release/zteflow.exe)"
+            head -c 4000 fmt.log 2>/dev/null || echo "(no fmt.log)"
             echo '```'
-            for f in fmt clippy test build; do
-              if [ -s "$f.log" ]; then
-                echo
-                echo "### $f output"
-                echo '```'
-                tail -n 120 "$f.log"
-                echo '```'
-              fi
-            done
+            echo
+            echo "### clippy"
+            echo '```'
+            head -c 4000 clippy.log 2>/dev/null || echo "(no clippy.log)"
+            echo '```'
+            echo
+            echo "### test"
+            echo '```'
+            head -c 4000 test.log 2>/dev/null || echo "(no test.log)"
+            echo '```'
+            echo
+            echo "### build"
+            echo '```'
+            head -c 4000 build.log 2>/dev/null || echo "(no build.log)"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail on errors
