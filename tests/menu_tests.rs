@@ -61,9 +61,10 @@ fn only_always_on_top_is_checkable() {
 #[test]
 fn tray_menu_has_one_item_per_action() {
     let (menu, always_on_top, plain_count) = build_tray_menu();
-    let expected_total = MENU_SPECS.iter().filter(|s| !s.separator).count();
-    assert_eq!(menu.items().len(), expected_total);
-    assert_eq!(plain_count, expected_total - 1);
+    // 每个动作一个可点击项（置顶是勾选项，不计入普通项）
+    assert_eq!(plain_count, MENU_SPECS.len() - 1);
+    // 菜单项 = 全部动作 + 「退出」前的分隔线
+    assert_eq!(menu.items().len(), MENU_SPECS.len() + 1);
     assert_eq!(
         always_on_top.id().0.as_str(),
         muda_id(MenuAction::ToggleAlwaysOnTop)

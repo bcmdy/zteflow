@@ -422,3 +422,39 @@ Windows 后端**根本没有实现**它，所以 `window.start_window_move()` �
 | 托盘菜单需长期持有 | `tray-icon` 只借用原生句柄，必须自己保留 `Box<dyn ContextMenu>` |
 | Windows 拖动用 `window_control_area` | `start_window_move()` 在 Windows 上是空实现 |
 | 拖动区与交互元素共存 | 交互元素加 `.occlude()` 阻断穿透 |
+
+### 第四轮反馈修正（2026-12-29 21:xx）
+
+用户反馈：「右键菜单依旧没有退出按钮，托盘右键也没有」「窗口还是无法拖动」「界面高度显示不全」
+「启动后窗口默认在显示器右上角」「透明度改为设置中，不要 10% 增减」。
+
+#### 1. 「退出」缺失 —— `MenuSpec.separator` 语义用错（真凶）
+
+原 `MenuSpec` 用 `separator: bool` 同时表达两件事：
+「这一项是分隔线」和「这一项前面有分隔线」。而「退出」被标成了 `separator: true`，
+于是两个菜单在生成时都执行了 `if spec.separator { continue; }` —— **「退出」被当成线条跳过了**。
+
+```rust
+// 修正前：退出项被跳过
+MenuSpec { action: MenuAction::Exit, label: "退出", separator: true, checkable: false }
+
+// 修正后：separator 字段整体移除，分隔线由独立常量表达
+MenuSpec { action: MenuAction::Exit, label: "退出", checkable: false }
+pub const EXIT_HAS_SEPARATOR: bool = true;
+```
+
+> 讽刺的是，前两轮我修的「菜单生命周期」「事件泵」都是真实缺陷，但都不是这一轮现象的原因 ——
+> 菜单项**根本没被加进去**。
+
+#### 2. 透明度改为设置窗口内调节
+
+- 移除菜单里的「透明度 +10% / -10%」；
+- 设置窗口新增「窗口透明度」一行，档位 20% / 40% / 60% / 80% / 100%；
+- 通过通道即时回传主窗口，点选后立刻生效（`SetLayeredWindowAttributes`）。
+
+#### 3. 窗口高度与启动位置
+
+- 主窗口 360×290 → **380×460**（原高度放不下 5 行摘要 + 速率图 + 折叠详情 + 二维码）；
+- 设置窗口 380×320 → **400×400**（新增透明度档位行后需要更多空间）；
+- 初始位置由 `Bounds::centered`（屏幕正中）改为 **屏幕右上角**（距右上 16px，
+  基于 `primary_display().visible_bounds()`，避开任务栏）。

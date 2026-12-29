@@ -13,7 +13,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, AssetSource, Bounds, ClickEvent, Context, FocusHandle, Focusable, ImageSource,
+    App, AppContext, AssetSource, ClickEvent, Context, FocusHandle, Focusable, ImageSource,
     InteractiveElement, KeyDownEvent, MouseButton, Render, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, actions, div, img,
     prelude::*, px, rgb, size,
@@ -24,17 +24,53 @@ use smallvec::SmallVec;
 
 use zteflow::chart::rate_chart;
 use zteflow::device::ApiMode;
-use zteflow::menu::{MENU_SPECS, MenuAction};
+use zteflow::menu::{EXIT_HAS_SEPARATOR, MENU_SPECS, MenuAction};
 use zteflow::model::{
     AppConfig, AppState, Command, CoreUpdate, DetailUpdate, Indicator, PollerHandle, spawn_poller,
 };
 use zteflow::platform::{
-    WINDOW_EFFECTS_SUPPORTED, clamp_opacity, set_always_on_top, set_window_opacity,
-    set_window_visible,
+    WINDOW_EFFECTS_SUPPORTED, set_always_on_top, set_window_opacity, set_window_visible,
 };
 use zteflow::tray::{TrayHandle, reset_event_handlers};
 
 actions!(zteflow, []);
+
+/// 主窗口尺寸。
+///
+/// 内容包含：标题区(30) + 5 行摘要 + 速率图 + 折叠标题，
+/// 折叠展开时还要放下设备详情与二维码，因此留足高度。
+const MAIN_WINDOW_WIDTH: f32 = 380.0;
+const MAIN_WINDOW_HEIGHT: f32 = 460.0;
+
+/// 设置窗口尺寸：4 组表单项 + 透明度档位 + 按钮行。
+const SETTINGS_WINDOW_WIDTH: f32 = 400.0;
+const SETTINGS_WINDOW_HEIGHT: f32 = 400.0;
+
+/// 窗口距屏幕右上角的边距。
+const SCREEN_MARGIN: f32 = 16.0;
+
+/// 在屏幕右上角计算窗口位置。
+///
+/// 用「可见区域」而不是整块屏幕，保证避开任务栏。
+fn top_right_bounds(window_size: gpui::Size<gpui::Pixels>, cx: &App) -> gpui::Bounds<gpui::Pixels> {
+    let visible = cx
+        .primary_display()
+        .map(|display| display.visible_bounds())
+        .unwrap_or_else(|| gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(1920.0), px(1080.0)),
+        });
+
+    let width = window_size.width.min(visible.size.width);
+    let height = window_size.height.min(visible.size.height);
+    // 减一点边距：窗口有不可见的阴影/边框，否则会贴到屏幕边缘。
+    let margin = px(SCREEN_MARGIN);
+    let origin = gpui::point(
+        visible.origin.x + visible.size.width - width - margin,
+        visible.origin.y + margin / 2.0,
+    );
+    gpui::Bounds::new(origin, gpui::size(width, height))
+}
 
 struct EmptyAssets;
 
@@ -78,11 +114,21 @@ struct SettingsApp {
     active_field: SettingsField,
     show_password: bool,
     focus: FocusHandle,
+    /// 窗口透明度（20–100）
+    opacity: u8,
+    /// 透明度即时回传通道
+    opacity_tx: std::sync::mpsc::Sender<u8>,
     saved_tx: std::sync::mpsc::Sender<AppConfig>,
 }
 
 impl SettingsApp {
-    fn new(config: &AppConfig, saved_tx: std::sync::mpsc::Sender<AppConfig>, cx: &mut App) -> Self {
+    fn new(
+        config: &AppConfig,
+        opacity: u8,
+        opacity_tx: std::sync::mpsc::Sender<u8>,
+        saved_tx: std::sync::mpsc::Sender<AppConfig>,
+        cx: &mut App,
+    ) -> Self {
         Self {
             base: config.base.clone(),
             password: config.password.clone(),
@@ -91,6 +137,8 @@ impl SettingsApp {
             active_field: SettingsField::Address,
             show_password: false,
             focus: cx.focus_handle(),
+            opacity,
+            opacity_tx,
             saved_tx,
         }
     }
@@ -107,6 +155,11 @@ impl SettingsApp {
 
     fn save(&mut self) {
         let _ = self.saved_tx.send(self.current_config());
+    }
+
+    /// 透明度变化时立即回传，主窗口即时生效。
+    fn publish_opacity(&self) {
+        let _ = self.opacity_tx.send(self.opacity);
     }
 
     fn edit_active_field(&mut self, key: &str) {
@@ -153,6 +206,7 @@ impl Render for SettingsApp {
         let interval = self.interval.clone();
         let mode = self.mode;
         let active = self.active_field;
+        let opacity = self.opacity;
 
         div()
             .flex()
@@ -267,6 +321,25 @@ impl Render for SettingsApp {
                         }),
                     )),
             )
+            .child(label("窗口透明度"))
+            .child(
+                div().flex().gap_1().items_center().children(
+                    OPACITY_PRESETS
+                        .iter()
+                        .map(|preset| {
+                            opacity_preset_button(
+                                *preset,
+                                opacity,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.opacity = *preset;
+                                    this.publish_opacity();
+                                    cx.notify();
+                                }),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            )
             .child(
                 div()
                     .flex()
@@ -290,6 +363,33 @@ impl Render for SettingsApp {
     }
 }
 
+/// 透明度可选档位。
+pub const OPACITY_PRESETS: &[u8] = &[20, 40, 60, 80, 100];
+
+/// 透明度档位按钮。
+fn opacity_preset_button(
+    preset: u8,
+    current: u8,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let active = current == preset;
+    div()
+        .id(format!("opacity-{preset}"))
+        .occlude()
+        .flex_1()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .text_center()
+        .bg(if active { rgb(0x2563EB) } else { rgb(0x26313E) })
+        .text_color(rgb(0xE6EDF3))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0x344255)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child(format!("{preset}%"))
+}
+
 struct ZteFlowApp {
     state: AppState,
     runtime: Option<Runtime>,
@@ -299,6 +399,8 @@ struct ZteFlowApp {
     focus: FocusHandle,
     /// 设置窗口保存后回传配置的通道
     settings_rx: Option<Receiver<AppConfig>>,
+    /// 设置窗口保存后回传透明度的通道
+    opacity_rx: Option<Receiver<u8>>,
 }
 
 impl ZteFlowApp {
@@ -311,6 +413,7 @@ impl ZteFlowApp {
             opacity: 100,
             focus: cx.focus_handle(),
             settings_rx: None,
+            opacity_rx: None,
         }
     }
 
@@ -367,6 +470,16 @@ impl ZteFlowApp {
             self.sync_tray();
             cx.notify();
         }
+    }
+
+    /// 取出设置窗口回传的最新透明度。
+    fn take_opacity(&mut self) -> Option<u8> {
+        let rx = self.opacity_rx.as_ref()?;
+        let mut latest = None;
+        while let Ok(opacity) = rx.try_recv() {
+            latest = Some(opacity);
+        }
+        latest
     }
 
     /// 取出待处理的托盘菜单动作。
@@ -442,13 +555,15 @@ impl ZteFlowApp {
 
     fn open_settings(&mut self, cx: &mut App) {
         let config = self.state.config.clone();
+        let opacity = self.opacity;
         let (tx, rx) = std::sync::mpsc::channel();
         self.settings_rx = Some(rx);
+        let (opacity_tx, opacity_rx) = std::sync::mpsc::channel();
+        self.opacity_rx = Some(opacity_rx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(380.0), px(320.0)),
+                window_bounds: Some(WindowBounds::Windowed(top_right_bounds(
+                    size(px(SETTINGS_WINDOW_WIDTH), px(SETTINGS_WINDOW_HEIGHT)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -459,22 +574,9 @@ impl ZteFlowApp {
                 focus: true,
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| SettingsApp::new(&config, tx, cx)),
+            move |_, cx| cx.new(|cx| SettingsApp::new(&config, opacity, opacity_tx, tx, cx)),
         )
         .detach_and_log_err(cx);
-    }
-
-    fn adjust_opacity(&mut self, window: &mut Window, delta: i16, cx: &mut Context<Self>) {
-        if !WINDOW_EFFECTS_SUPPORTED {
-            return;
-        }
-        let next = clamp_opacity((self.opacity as i16 + delta).clamp(0, 255) as u8);
-        if next == self.opacity {
-            return;
-        }
-        self.opacity = next;
-        set_window_opacity(window, next);
-        cx.notify();
     }
 
     fn apply_menu_action(
@@ -500,8 +602,6 @@ impl ZteFlowApp {
                     cx.notify();
                 }
             }
-            MenuAction::OpacityUp => self.adjust_opacity(window, 10, cx),
-            MenuAction::OpacityDown => self.adjust_opacity(window, -10, cx),
             MenuAction::Exit => {
                 self.command(Command::Stop);
                 cx.quit();
@@ -577,7 +677,8 @@ impl ZteFlowApp {
         let always_on_top = self.always_on_top;
         let mut items: Vec<gpui::AnyElement> = Vec::new();
         for spec in MENU_SPECS {
-            if spec.separator {
+            // 「退出」前插入一条分隔线
+            if EXIT_HAS_SEPARATOR && spec.action == MenuAction::Exit {
                 items.push(
                     div()
                         .h(px(6.0))
@@ -586,7 +687,6 @@ impl ZteFlowApp {
                         .child(div().h(px(1.0)))
                         .into_any_element(),
                 );
-                continue;
             }
             if spec.checkable && !WINDOW_EFFECTS_SUPPORTED {
                 continue;
@@ -928,7 +1028,7 @@ fn main() {
         .with_assets(EmptyAssets)
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(360.0), px(290.0)), cx);
+            let bounds = top_right_bounds(size(px(MAIN_WINDOW_WIDTH), px(MAIN_WINDOW_HEIGHT)), cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -979,6 +1079,16 @@ fn main() {
                                                 for action in actions {
                                                     app.apply_menu_action(action, window, app_cx);
                                                 }
+                                            });
+                                        }
+                                        // 透明度需要作用到窗口，放在有窗口上下文的这一层
+                                        if let Some(opacity) =
+                                            entity.update(cx, |app, _| app.take_opacity())
+                                        {
+                                            entity.update(cx, |app, app_cx| {
+                                                app.opacity = opacity;
+                                                set_window_opacity(window, opacity);
+                                                app_cx.notify();
                                             });
                                         }
                                         // 再处理纯数据更新
