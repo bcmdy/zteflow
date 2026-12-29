@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
-use tray_icon::menu::{CheckMenuItem, MenuEvent};
+use tray_icon::menu::{CheckMenuItem, ContextMenu, MenuEvent};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::menu::{MenuAction, action_from_menu_event, build_tray_menu};
@@ -15,6 +15,12 @@ pub struct TrayHandle {
     icon: TrayIcon,
     /// 「置顶」菜单项，用于同步勾选态
     always_on_top_item: CheckMenuItem,
+    /// 必须持有菜单本身。
+    ///
+    /// tray-icon 在创建托盘图标时只取出菜单的原生句柄（Windows 上是裸 `HMENU`），
+    /// 并不保存拥有菜单的 `Box<dyn ContextMenu>`。若这里不持有菜单，菜单会被释放，
+    /// 托盘右键时拿到的是悬垂指针 —— 表现为菜单空白 / 没有「退出」/ 偶发崩溃。
+    _menu: Box<dyn ContextMenu>,
     pub actions: Receiver<MenuAction>,
 }
 
@@ -52,11 +58,14 @@ fn rgba_icon(indicator: Indicator) -> Icon {
 /// 必须在主线程创建（Windows 托盘窗口依赖主线程消息循环；GPUI 主线程已有消息泵）。
 pub fn create_tray() -> Result<TrayHandle, String> {
     let (menu, always_on_top_item, _plain_count) = build_tray_menu();
+    // 菜单必须一直存活：tray-icon 只借用它的原生句柄（Windows 裸 HMENU）。
+    // muda::Menu 内部是 Rc 共享的，克隆一份给 builder，另一份由 TrayHandle 持有。
+    let menu_clone = menu.clone();
     let icon = TrayIconBuilder::new()
         .with_id("zteflow-tray")
         .with_icon(rgba_icon(Indicator::Relogging))
         .with_tooltip("ZteFlow · 启动中")
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu_clone))
         .with_menu_on_left_click(false)
         .with_menu_on_right_click(true)
         .build()
@@ -85,6 +94,7 @@ pub fn create_tray() -> Result<TrayHandle, String> {
     Ok(TrayHandle {
         icon,
         always_on_top_item,
+        _menu: Box::new(menu),
         actions: rx,
     })
 }

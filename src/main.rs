@@ -15,7 +15,8 @@ use std::time::Duration;
 use gpui::{
     App, AppContext, AssetSource, Bounds, ClickEvent, Context, FocusHandle, Focusable, ImageSource,
     InteractiveElement, KeyDownEvent, MouseButton, Render, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowDecorations, WindowOptions, actions, div, img, prelude::*, px, rgb, size,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, actions, div, img,
+    prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use image::Frame;
@@ -523,9 +524,10 @@ impl ZteFlowApp {
             .bg(rgb(0x18202A))
             .border_b_1()
             .border_color(rgb(0x2A3441))
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
-            })
+            // Windows 上 Window::start_window_move() 是空实现；
+            // WindowControlArea::Drag 让 Windows 后端在 WM_NCHITTEST 返回 HTCAPTION，
+            // 由系统原生处理整窗拖动。
+            .window_control_area(WindowControlArea::Drag)
             .child(
                 div().flex().items_center().gap_2().child("ZteFlow").child(
                     div()
@@ -617,6 +619,7 @@ impl ZteFlowApp {
         Some(
             div()
                 .id("context-menu")
+                .occlude()
                 .absolute()
                 .left(px(f32::from(anchor.x)))
                 .top(px(f32::from(anchor.y)))
@@ -676,9 +679,7 @@ impl Render for ZteFlowApp {
             .p_3()
             .flex_1()
             .overflow_y_scroll()
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
-            });
+            .window_control_area(WindowControlArea::Drag);
 
         if let Some(error) = &self.state.last_error {
             body = body.child(
@@ -727,6 +728,7 @@ impl Render for ZteFlowApp {
         body = body.child(
             div()
                 .id("details-toggle")
+                .occlude()
                 .flex()
                 .justify_between()
                 .items_center()
@@ -840,6 +842,7 @@ fn button(
 ) -> impl IntoElement {
     div()
         .id(text)
+        .occlude()
         .px_2()
         .py_1()
         .rounded_sm()
@@ -858,6 +861,7 @@ fn titlebar_button(
 ) -> impl IntoElement {
     div()
         .id(format!("titlebar-{text}"))
+        .occlude()
         .px_2()
         .py_1()
         .rounded_sm()

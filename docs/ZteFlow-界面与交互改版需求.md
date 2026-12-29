@@ -372,3 +372,53 @@ Rust 在 Windows 上默认链接 console 子系统，GUI 程序需要显式声�
 2. **托盘菜单回调不在 GPUI 主线程**：`muda` 的 `MenuEvent::send` 由 Win32 消息触发，只负责把动作写入通道；真正执行必须回到 GPUI 主线程并拿到 `&mut Window`。
 3. **`window.spawn` + `update_root`** 是在 GPUI 0.3.0 中周期性获取窗口上下文的正确方式；`Entity::update` 的闭包签名只有 `(&mut T, &mut Context<T>)`，需要窗口的操作必须放在 `update_root` 回调层。
 4. **GPUI 的 `on_click` 只响应左键**：右键菜单必须挂 `on_aux_click`。
+
+### 第三轮反馈修正（2026-12-29 21:xx）
+
+用户再次反馈「托盘右键也没有」「窗口还是无法拖动」。经读源码 + Win32 实测，找到两个**独立的底层原因**：
+
+#### 1. 托盘菜单空白：菜单被提前释放（悬垂 `HMENU`）
+
+`tray-icon` 的 `TrayIcon::new(attrs)` 只取出菜单的原生句柄：
+
+```rust
+// tray-icon-0.29.0/src/platform_impl/windows/mod.rs
+hpopupmenu: attrs.menu.as_ref().map(|m| m.hpopupmenu() as _),
+```
+
+它**不保存**拥有菜单的 `Box<dyn ContextMenu>`；`attrs` 随后被丢弃，菜单对象被释放，
+Windows 侧只剩一个悬垂 `HMENU` 指针。表现就是右键时菜单空白 / 缺项 / 偶发崩溃。
+
+**修复**：`TrayHandle` 增加 `_menu: Box<dyn ContextMenu>` 字段长期持有菜单。
+`muda::Menu` 内部是 `Rc` 共享的（`#[derive(Clone)]`），因此克隆一份交给 builder，
+另一份由 `TrayHandle` 持有，两边共享同一份原生菜单。
+
+> 实证：写了个独立探针程序，用 `GetMenuItemCount` / `GetMenuStringW` 直接读 Win32 菜单，
+> 确认菜单项**定义上完全正确**（7 项，含「退出」，id=0x3ee）—— 说明问题不在定义，
+> 而在菜单对象的生命周期。
+
+#### 2. 窗口无法拖动：Windows 上 `start_window_move()` 是空实现
+
+GPUI 的 `PlatformWindow::start_window_move()` 默认实现就是空函数：
+
+```rust
+// gpui-0.3.0/src/platform.rs
+fn start_window_move(&self) {}
+```
+
+其文档也写明「Handle window movement for **Linux and macOS**」。
+Windows 后端**根本没有实现**它，所以 `window.start_window_move()` 在 Windows 上什么也不做。
+
+**修复**：改用 GPUI 为此提供的跨平台机制 —— `window_control_area(WindowControlArea::Drag)`。
+它让元素在 `WM_NCHITTEST` 中被判定为 `HTCAPTION`，由 Windows 原生处理整窗拖动
+（GPUI Windows 后端 `handle_hit_test_msg` 中确实把 `WindowControlArea::Drag` 映射为 `HTCAPTION`）。
+
+同时给按钮、菜单、折叠标题加 `.occlude()`，避免射线穿透到拖动区导致误拖。
+
+#### 本轮涉及的关键结论
+
+| 结论 | 说明 |
+| --- | --- |
+| 托盘菜单需长期持有 | `tray-icon` 只借用原生句柄，必须自己保留 `Box<dyn ContextMenu>` |
+| Windows 拖动用 `window_control_area` | `start_window_move()` 在 Windows 上是空实现 |
+| 拖动区与交互元素共存 | 交互元素加 `.occlude()` 阻断穿透 |
