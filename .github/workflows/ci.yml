@@ -43,7 +43,7 @@ jobs:
         run: |
           set -o pipefail
           cargo fmt --all -- --check 2>&1 | tee fmt.log
-          echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > fmt.exit
 
       - name: Apply rustfmt
         if: always()
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -o pipefail
           cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
-          echo "CLIPPY_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > clippy.exit
 
       - name: Unit tests
         id: tests
@@ -66,7 +66,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --all-targets 2>&1 | tee test.log
-          echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > test.exit
 
       - name: Release build
         id: build
@@ -75,7 +75,7 @@ jobs:
         run: |
           set -o pipefail
           cargo build --release 2>&1 | tee build.log
-          echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > build.exit
 
       - name: Publish diagnostics branch
         if: always()
@@ -86,7 +86,7 @@ jobs:
           mkdir -p ci-diagnostics
           {
             echo "# exit codes"
-            echo "fmt=${FMT_EXIT:-skipped} clippy=${CLIPPY_EXIT:-skipped} test=${TEST_EXIT:-skipped} build=${BUILD_EXIT:-skipped}"
+            echo "fmt=$(cat fmt.exit 2>/dev/null || echo skipped) clippy=$(cat clippy.exit 2>/dev/null || echo skipped) test=$(cat test.exit 2>/dev/null || echo skipped) build=$(cat build.exit 2>/dev/null || echo skipped)"
             for f in fmt clippy test build; do
               echo
               echo "===== $f ====="
@@ -111,10 +111,10 @@ jobs:
             echo
             echo "| step | exit |"
             echo "| --- | --- |"
-            echo "| fmt | ${FMT_EXIT:-skipped} |"
-            echo "| clippy | ${CLIPPY_EXIT:-skipped} |"
-            echo "| test | ${TEST_EXIT:-skipped} |"
-            echo "| build | ${BUILD_EXIT:-skipped} |"
+            echo "| fmt | $(cat fmt.exit 2>/dev/null || echo skipped) |"
+            echo "| clippy | $(cat clippy.exit 2>/dev/null || echo skipped) |"
+            echo "| test | $(cat test.exit 2>/dev/null || echo skipped) |"
+            echo "| build | $(cat build.exit 2>/dev/null || echo skipped) |"
             echo
             echo "### fmt diff"
             echo '```'
@@ -138,12 +138,20 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail on errors
-        if: env.FMT_EXIT != '0' || env.CLIPPY_EXIT != '0' || env.TEST_EXIT != '0' || env.BUILD_EXIT != '0'
         shell: bash
-        run: exit 1
+        run: |
+          status=0
+          for f in fmt clippy test build; do
+            code=$(cat "$f.exit" 2>/dev/null || echo 1)
+            if [ "$code" != "0" ]; then
+              echo "::error title=$f::exit code $code"
+              status=1
+            fi
+          done
+          exit $status
 
       - name: Upload artifact
-        if: env.BUILD_EXIT == '0'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: zteflow-linux
@@ -171,7 +179,7 @@ jobs:
         run: |
           set -o pipefail
           cargo fmt --all -- --check 2>&1 | tee fmt.log
-          echo "FMT_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > fmt.exit
 
       - name: Clippy
         id: clippy
@@ -180,7 +188,7 @@ jobs:
         run: |
           set -o pipefail
           cargo clippy --all-targets -- -D warnings 2>&1 | tee clippy.log
-          echo "CLIPPY_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > clippy.exit
 
       - name: Unit tests
         id: tests
@@ -189,7 +197,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --all-targets 2>&1 | tee test.log
-          echo "TEST_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > test.exit
 
       - name: Release build
         id: build
@@ -198,7 +206,7 @@ jobs:
         run: |
           set -o pipefail
           cargo build --release 2>&1 | tee build.log
-          echo "BUILD_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          echo "${PIPESTATUS[0]}" > build.exit
 
       - name: Publish diagnostics branch
         if: always()
@@ -209,7 +217,7 @@ jobs:
           mkdir -p ci-diagnostics
           {
             echo "# exit codes"
-            echo "fmt=${FMT_EXIT:-skipped} clippy=${CLIPPY_EXIT:-skipped} test=${TEST_EXIT:-skipped} build=${BUILD_EXIT:-skipped}"
+            echo "fmt=$(cat fmt.exit 2>/dev/null || echo skipped) clippy=$(cat clippy.exit 2>/dev/null || echo skipped) test=$(cat test.exit 2>/dev/null || echo skipped) build=$(cat build.exit 2>/dev/null || echo skipped)"
             for f in fmt clippy test build; do
               echo
               echo "===== $f ====="
@@ -234,10 +242,10 @@ jobs:
             echo
             echo "| step | exit |"
             echo "| --- | --- |"
-            echo "| fmt | ${FMT_EXIT:-skipped} |"
-            echo "| clippy | ${CLIPPY_EXIT:-skipped} |"
-            echo "| test | ${TEST_EXIT:-skipped} |"
-            echo "| build | ${BUILD_EXIT:-skipped} |"
+            echo "| fmt | $(cat fmt.exit 2>/dev/null || echo skipped) |"
+            echo "| clippy | $(cat clippy.exit 2>/dev/null || echo skipped) |"
+            echo "| test | $(cat test.exit 2>/dev/null || echo skipped) |"
+            echo "| build | $(cat build.exit 2>/dev/null || echo skipped) |"
             echo
             echo "### fmt diff"
             echo '```'
@@ -261,12 +269,20 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail on errors
-        if: env.FMT_EXIT != '0' || env.CLIPPY_EXIT != '0' || env.TEST_EXIT != '0' || env.BUILD_EXIT != '0'
         shell: bash
-        run: exit 1
+        run: |
+          status=0
+          for f in fmt clippy test build; do
+            code=$(cat "$f.exit" 2>/dev/null || echo 1)
+            if [ "$code" != "0" ]; then
+              echo "::error title=$f::exit code $code"
+              status=1
+            fi
+          done
+          exit $status
 
       - name: Upload artifact
-        if: env.BUILD_EXIT == '0'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: zteflow-windows
