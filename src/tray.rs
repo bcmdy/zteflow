@@ -1,7 +1,7 @@
 //! tray-icon 封装：静态状态色图标、tooltip、右键菜单（Windows 为主，Linux 使用 ksni 后端保证可编译）。
 
-use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};

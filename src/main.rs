@@ -1,8 +1,8 @@
 //! ZteFlow — 中兴随身 WiFi 低占用系统托盘流量监控。
 //! GPUI 主线程负责 UI 与托盘事件；1 条后台线程做阻塞式 ureq 轮询。
 
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use gpui::{
@@ -749,13 +749,12 @@ fn main() {
                             cx.background_executor()
                                 .timer(Duration::from_millis(250))
                                 .await;
-                            let alive = cx
-                                .update(|cx| {
-                                    weak.update(cx, |app, cx| {
-                                        app.drain_channels(cx);
-                                    })
-                                    .is_ok()
-                                });
+                            let alive = cx.update(|cx| {
+                                weak.update(cx, |app, cx| {
+                                    app.drain_channels(cx);
+                                })
+                                .is_ok()
+                            });
                             if !alive {
                                 break;
                             }

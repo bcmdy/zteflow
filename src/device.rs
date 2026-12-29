@@ -8,7 +8,7 @@ use serde_json::Value;
 use ureq::Agent;
 
 use crate::parse::{
-    CORE_FIELDS, CellInfo, LoginResult, QoS, QOS_AT_COMMANDS, SessionState, Status, SysStat,
+    CORE_FIELDS, CellInfo, LoginResult, QOS_AT_COMMANDS, QoS, SessionState, Status, SysStat,
     field_u64, format_percent, is_logged_in, parse_cell, parse_login_result, parse_qci,
     parse_status, parse_sysstat, parse_wifi_password,
 };
