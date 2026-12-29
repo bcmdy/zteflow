@@ -31,7 +31,7 @@ jobs:
       - name: Check format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
+      - name: Clippy (-D warnings) (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
@@ -71,7 +71,7 @@ jobs:
       - name: Check format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
+      - name: Clippy (-D warnings) (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Unit tests
