@@ -39,11 +39,10 @@ jobs:
           echo "=== RUSTFMT DIFF ==="
           cat fmt.txt
           python3 - <<'PY'
-          import urllib.parse
-          lines = open('fmt.txt', encoding='utf-8', errors='replace').read().splitlines()
-          for i, line in enumerate(lines[:80]):
-              msg = urllib.parse.quote(line.replace('%', '%25'), safe='')
-              print(f"::error title=rustfmt-{i}::{msg}")
+          import base64, zlib
+          data = open('fmt.txt', 'rb').read()
+          enc = base64.b64encode(zlib.compress(data, 9)).decode()
+          print(f"::error title=rustfmt-gz::{enc}")
           PY
       - name: Clippy (-D warnings) (-D warnings)
         run: cargo clippy --all-targets -- -D warnings
