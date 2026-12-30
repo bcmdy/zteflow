@@ -1,8 +1,7 @@
 //! ZteFlow — 中兴随身 WiFi 低占用系统托盘流量监控。
 //!
 //! 交互约定：
-//! - 主窗口只展示信息，不放功能按钮；
-//! - 自绘标题区只保留「置顶」与「隐藏」（无最大化 / 关闭）；
+//! - 主窗口无独立顶栏，图钉置顶与眼睛隐藏按钮融入正文；
 //! - 「设备详情 / 设置 / 刷新 / 置顶 / 隐藏 / 退出」统一放在右键菜单（托盘与窗口一致）；
 //! - 窗口任意位置（除按钮外）按下左键可拖动。
 
@@ -33,6 +32,7 @@ use zteflow::platform::{
 };
 use zteflow::tray::{TrayHandle, reset_event_handlers};
 
+mod input;
 mod ui;
 
 actions!(zteflow, []);
@@ -41,7 +41,7 @@ actions!(zteflow, []);
 ///
 /// 紧凑监控视图：下沿停在速率图，设备详情使用独立窗口。
 const MAIN_WINDOW_WIDTH: f32 = 380.0;
-const MAIN_WINDOW_HEIGHT: f32 = 340.0;
+const MAIN_WINDOW_HEIGHT: f32 = 310.0;
 
 /// 设置窗口尺寸：连接表单 + 不透明度滑块 + 按钮行。
 const SETTINGS_WINDOW_WIDTH: f32 = 400.0;
@@ -105,17 +105,14 @@ struct ContextMenuState {
 /// 设置窗口的表单状态。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsField {
-    Address,
-    Password,
-    Interval,
     Mode,
     Opacity,
 }
 
 struct SettingsApp {
-    base: String,
-    password: String,
-    interval: String,
+    base: gpui::Entity<input::TextInput>,
+    password: gpui::Entity<input::TextInput>,
+    interval: gpui::Entity<input::TextInput>,
     mode: ApiMode,
     active_field: SettingsField,
     show_password: bool,
@@ -139,11 +136,12 @@ impl SettingsApp {
         cx: &mut App,
     ) -> Self {
         Self {
-            base: config.base.clone(),
-            password: config.password.clone(),
-            interval: config.interval_secs.to_string(),
+            base: cx.new(|cx| input::TextInput::new(config.base.clone(), false, cx)),
+            password: cx.new(|cx| input::TextInput::new(config.password.clone(), true, cx)),
+            interval: cx
+                .new(|cx| input::TextInput::new(config.interval_secs.to_string(), false, cx)),
             mode: config.mode,
-            active_field: SettingsField::Address,
+            active_field: SettingsField::Mode,
             show_password: false,
             focus: cx.focus_handle(),
             opacity,
@@ -155,18 +153,24 @@ impl SettingsApp {
         }
     }
 
-    fn current_config(&self) -> AppConfig {
+    fn current_config(&self, cx: &App) -> AppConfig {
         AppConfig {
-            base: self.base.clone(),
-            password: self.password.clone(),
+            base: self.base.read(cx).text(),
+            password: self.password.read(cx).text(),
             mode: self.mode,
-            interval_secs: self.interval.trim().parse::<u64>().unwrap_or(3),
+            interval_secs: self
+                .interval
+                .read(cx)
+                .text()
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(3),
         }
         .normalized()
     }
 
-    fn save(&mut self) {
-        let _ = self.saved_tx.send(self.current_config());
+    fn save(&mut self, cx: &App) {
+        let _ = self.saved_tx.send(self.current_config(cx));
         let _ = self.opacity_tx.send(self.opacity);
     }
 
@@ -188,32 +192,6 @@ impl SettingsApp {
     fn publish_opacity(&self) {
         let _ = self.opacity_tx.send(self.opacity);
     }
-
-    fn edit_active_field(&mut self, key: &str) {
-        let target = match self.active_field {
-            SettingsField::Address => &mut self.base,
-            SettingsField::Password => &mut self.password,
-            SettingsField::Interval => &mut self.interval,
-            SettingsField::Mode | SettingsField::Opacity => return,
-        };
-        match key {
-            "backspace" => {
-                target.pop();
-            }
-            "space" => target.push(' '),
-            "slash" => target.push('/'),
-            "colon" => target.push(':'),
-            "period" => target.push('.'),
-            "minus" => target.push('-'),
-            "underscore" => target.push('_'),
-            "at" => target.push('@'),
-            "equal" => target.push('='),
-            "plus" => target.push('+'),
-            "shift-slash" => target.push('?'),
-            _ if key.len() == 1 => target.push_str(key),
-            _ => {}
-        }
-    }
 }
 
 impl Focusable for SettingsApp {
@@ -224,15 +202,7 @@ impl Focusable for SettingsApp {
 
 impl Render for SettingsApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let base = self.base.clone();
-        let masked = if self.show_password {
-            self.password.clone()
-        } else {
-            "*".repeat(self.password.chars().count())
-        };
-        let interval = self.interval.clone();
         let mode = self.mode;
-        let active = self.active_field;
         let opacity = self.opacity;
 
         div()
@@ -278,16 +248,41 @@ impl Render for SettingsApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if key == "enter" {
-                    this.save();
+                    if [&this.base, &this.password, &this.interval]
+                        .iter()
+                        .any(|field| field.read(cx).is_composing())
+                    {
+                        return;
+                    }
+                    this.save(cx);
                     window.remove_window();
+                    cx.stop_propagation();
                     return;
                 }
                 if key == "escape" {
                     this.cancel();
                     window.remove_window();
+                    cx.stop_propagation();
                     return;
                 }
-                if this.active_field == SettingsField::Opacity && WINDOW_EFFECTS_SUPPORTED {
+                if key == "tab" {
+                    let fields = [&this.base, &this.password, &this.interval];
+                    let current = fields
+                        .iter()
+                        .position(|f| f.focus_handle(cx).is_focused(window));
+                    let next = match current {
+                        Some(i) if event.keystroke.modifiers.shift => (i + 2) % 3,
+                        Some(i) => (i + 1) % 3,
+                        None => 0,
+                    };
+                    window.focus(&fields[next].focus_handle(cx), cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.focus.is_focused(window)
+                    && this.active_field == SettingsField::Opacity
+                    && WINDOW_EFFECTS_SUPPORTED
+                {
                     this.opacity = match key {
                         "left" | "down" => this.opacity.saturating_sub(1).max(20),
                         "right" | "up" => this.opacity.saturating_add(1).min(100),
@@ -296,11 +291,9 @@ impl Render for SettingsApp {
                         _ => this.opacity,
                     };
                     this.publish_opacity();
-                } else {
-                    this.edit_active_field(key);
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                cx.stop_propagation();
-                cx.notify();
             }))
             .child(
                 div()
@@ -315,12 +308,7 @@ impl Render for SettingsApp {
                     .gap_2()
                     .items_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = SettingsField::Address;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }))
-                    .child(input_box(&base, active == SettingsField::Address)),
+                    .child(self.base.clone()),
             )
             .child(label("登录密码（仅存内存，不落盘）"))
             .child(
@@ -330,16 +318,13 @@ impl Render for SettingsApp {
                     .gap_2()
                     .items_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = SettingsField::Password;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }))
-                    .child(input_box(&masked, active == SettingsField::Password))
+                    .child(self.password.clone())
                     .child(button(
                         "显示/隐藏",
                         cx.listener(|this, _, _, cx| {
                             this.show_password = !this.show_password;
+                            this.password
+                                .update(cx, |field, cx| field.set_masked(!this.show_password, cx));
                             cx.notify();
                         }),
                     )),
@@ -352,12 +337,7 @@ impl Render for SettingsApp {
                     .gap_2()
                     .items_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = SettingsField::Interval;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }))
-                    .child(input_box(&interval, active == SettingsField::Interval)),
+                    .child(self.interval.clone()),
             )
             .child(label("接口模式（自动先试 reqproc，失败试 goform）"))
             .child(
@@ -486,8 +466,8 @@ impl Render for SettingsApp {
                     .mt_2()
                     .child(button(
                         "保存",
-                        cx.listener(|this, _, window, _| {
-                            this.save();
+                        cx.listener(|this, _, window, cx| {
+                            this.save(cx);
                             window.remove_window();
                         }),
                     ))
@@ -757,19 +737,23 @@ impl ZteFlowApp {
                     title: Some("ZteFlow 设置".into()),
                     ..Default::default()
                 }),
-                show: true,
+                show: !cfg!(windows),
                 focus: true,
                 window_min_size: Some(size(px(360.0), px(460.0))),
                 ..Default::default()
             },
             move |window, cx| {
+                zteflow::platform::set_taskbar_hidden(window);
+                if cfg!(windows) {
+                    set_window_visible(window, true);
+                }
                 let cancel_tx = opacity_tx.clone();
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = cancel_tx.send(opacity);
                     true
                 });
                 let entity = cx.new(|cx| SettingsApp::new(&config, opacity, opacity_tx, tx, cx));
-                entity.update(cx, |view, cx| window.focus(&view.focus, cx));
+                entity.update(cx, |view, cx| window.focus(&view.base.focus_handle(cx), cx));
                 entity
             },
         );
@@ -810,12 +794,16 @@ impl ZteFlowApp {
                     title: Some("ZteFlow 设备详情".into()),
                     ..Default::default()
                 }),
-                show: true,
+                show: !cfg!(windows),
                 focus: true,
                 window_min_size: Some(size(px(360.0), px(400.0))),
                 ..Default::default()
             },
             move |window, cx| {
+                zteflow::platform::set_taskbar_hidden(window);
+                if cfg!(windows) {
+                    set_window_visible(window, true);
+                }
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = tx.send(());
                     true
@@ -869,74 +857,36 @@ impl ZteFlowApp {
         }
     }
 
-    /// 自绘标题区：只保留「置顶」与「隐藏」。
-    fn render_titlebar(&mut self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let always_on_top = self.always_on_top;
-        let opacity = self.opacity;
-
+    /// Small icon controls share the status row, without a separate titlebar surface.
+    fn render_controls(&mut self, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pinned = self.always_on_top;
         div()
-            .id("titlebar")
-            .h(px(34.0 * scale))
-            .px(px(12.0 * scale))
-            .text_size(px(11.0 * scale))
             .flex()
             .items_center()
-            .justify_between()
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            // Windows 上 Window::start_window_move() 是空实现；
-            // WindowControlArea::Drag 让 Windows 后端在 WM_NCHITTEST 返回 HTCAPTION，
-            // 由系统原生处理整窗拖动。
-            .window_control_area(WindowControlArea::Drag)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0 * scale))
-                    .child("ZteFlow")
-                    .child(
-                        div()
-                            .size(px(7.0 * scale))
-                            .rounded_full()
-                            .bg(status_color(self.state.indicator())),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0 * scale))
-                    .when(WINDOW_EFFECTS_SUPPORTED, |d| {
-                        d.child(titlebar_button(
-                            scale,
-                            if always_on_top {
-                                "置顶 ✓"
-                            } else {
-                                "置顶"
-                            },
-                            cx.listener(|this, _, window, cx| {
-                                this.always_on_top = !this.always_on_top;
-                                set_always_on_top(window, this.always_on_top);
-                                this.sync_tray();
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(titlebar_button(
-                        scale,
-                        "隐藏",
-                        cx.listener(|this, _, window, cx| {
-                            this.hide_to_tray(window, cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(10.0 * scale))
-                            .text_color(rgb(MUTED))
-                            .child(format!("{opacity}%")),
-                    ),
-            )
+            .gap(px(3.0 * scale))
+            .when(WINDOW_EFFECTS_SUPPORTED, |d| {
+                d.child(icon_button(
+                    "pin-window",
+                    ui::ControlIcon::Pin,
+                    scale,
+                    pinned,
+                    cx.listener(|this, _, window, cx| {
+                        let next = !this.always_on_top;
+                        if set_always_on_top(window, next) {
+                            this.always_on_top = next;
+                            this.sync_tray();
+                        }
+                        cx.notify();
+                    }),
+                ))
+            })
+            .child(icon_button(
+                "hide-window",
+                ui::ControlIcon::Eye,
+                scale,
+                false,
+                cx.listener(|this, _, window, cx| this.hide_to_tray(window, cx)),
+            ))
     }
 
     /// 窗口内自绘右键菜单。
@@ -1057,8 +1007,7 @@ impl Render for ZteFlowApp {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.menu.anchor = None;
                 cx.notify();
-            }))
-            .child(self.render_titlebar(scale, cx));
+            }));
         let status_text = self.state.last_error.clone().unwrap_or_else(|| {
             format!(
                 "{} · 每 {} 秒采样",
@@ -1213,6 +1162,7 @@ impl Render for ZteFlowApp {
                         .child("等待采样…"),
                 )
             });
+        let controls = self.render_controls(scale, cx);
         let body = div()
             .id("body")
             .flex()
@@ -1224,16 +1174,39 @@ impl Render for ZteFlowApp {
             .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
-                    .h(px(18.0 * scale))
+                    .h(px(22.0 * scale))
                     .flex_shrink_0()
-                    .text_size(px(10.0 * scale))
-                    .text_color(if self.state.last_error.is_some() {
-                        rgb(0xF87171)
-                    } else {
-                        rgb(MUTED)
-                    })
-                    .truncate()
-                    .child(status_text),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0 * scale))
+                            .child(
+                                div()
+                                    .size(px(6.0 * scale))
+                                    .rounded_full()
+                                    .bg(status_color(indicator)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(10.0 * scale))
+                                    .text_color(if self.state.last_error.is_some() {
+                                        rgb(0xF87171)
+                                    } else {
+                                        rgb(MUTED)
+                                    })
+                                    .truncate()
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(controls),
             )
             .child(speed)
             .child(summary)
@@ -1278,24 +1251,33 @@ fn button(
         .child(text)
 }
 
-fn titlebar_button(
+fn icon_button(
+    id: &'static str,
+    icon: ui::ControlIcon,
     scale: f32,
-    text: &'static str,
+    active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let hint = match icon {
+        ui::ControlIcon::Pin if active => "取消置顶",
+        ui::ControlIcon::Pin => "置顶",
+        ui::ControlIcon::Eye => "隐藏到托盘",
+    };
     div()
-        .id(format!("titlebar-{text}"))
+        .id(id)
         .occlude()
-        .px(px(6.0 * scale))
-        .py(px(3.0 * scale))
+        .size(px(22.0 * scale))
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded(px(5.0 * scale))
-        .bg(rgb(PANEL))
-        .text_color(rgb(TEXT))
         .cursor_pointer()
+        .when(active, |d| d.bg(rgb(PANEL)))
         .hover(|style| style.bg(rgb(BORDER)))
+        .tooltip(move |_, cx| cx.new(|_| ui::IconHint(hint)).into())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(text)
+        .child(ui::control_icon(icon, scale, active))
 }
 
 fn mode_button(
@@ -1314,19 +1296,6 @@ fn mode_button(
         .cursor_pointer()
         .on_click(on_click)
         .child(text)
-}
-
-fn input_box(text: &str, active: bool) -> impl IntoElement {
-    div()
-        .flex_1()
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .bg(rgb(0x0C1117))
-        .border_1()
-        .border_color(if active { rgb(0x2563EB) } else { rgb(BORDER) })
-        .truncate()
-        .child(text.to_string())
 }
 
 /// 把 PNG 字节解码成 GPUI 渲染所需的 BGRA `RenderImage`（仅折叠区展开时调用）。
@@ -1352,6 +1321,7 @@ fn main() {
         .with_assets(EmptyAssets)
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(|cx: &mut App| {
+            input::register(cx);
             let bounds = top_right_bounds(size(px(MAIN_WINDOW_WIDTH), px(MAIN_WINDOW_HEIGHT)), cx);
             cx.open_window(
                 WindowOptions {
@@ -1362,11 +1332,12 @@ fn main() {
                         ..Default::default()
                     }),
                     window_decorations: Some(WindowDecorations::Client),
-                    show: true,
+                    show: !cfg!(windows),
                     focus: true,
                     ..Default::default()
                 },
                 |window, cx| {
+                    zteflow::platform::set_taskbar_hidden(window);
                     if !zteflow::platform::install_aspect_ratio(
                         window,
                         MAIN_WINDOW_WIDTH as f64,
@@ -1384,6 +1355,9 @@ fn main() {
                         false
                     });
                     app.update(cx, |app, cx| app.start_poller(cx));
+                    if cfg!(windows) {
+                        set_window_visible(window, true);
+                    }
 
                     // 定时事件泵：托盘菜单、轮询数据、设置回传都在 GPUI 主线程处理。
                     // 窗口隐藏时 GPUI 可能降低/暂停帧刷新，但定时任务仍会唤醒主线程，
@@ -1477,10 +1451,10 @@ mod ui_tests {
 
     #[test]
     fn compact_layout_fits_chart_with_or_without_limit() {
-        // title + body padding + status + speeds + totals + monthly + chart + four gaps.
+        // body padding + integrated status/controls + speeds + totals + monthly + chart + four gaps.
         // The empty-state label is absolute and errors share the status slot.
         let chart = 12.0 + 12.0 + 10.0 + 4.0 + 86.0;
-        let height = 34.0 + 20.0 + 18.0 + 60.0 + 36.0 + 26.0 + chart + 20.0;
+        let height = 20.0 + 22.0 + 60.0 + 36.0 + 26.0 + chart + 20.0;
         assert!(height <= MAIN_WINDOW_HEIGHT);
         assert!(MAIN_WINDOW_HEIGHT - height <= 4.0);
     }

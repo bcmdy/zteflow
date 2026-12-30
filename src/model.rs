@@ -50,7 +50,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             base: DEFAULT_BASE.to_string(),
-            password: String::new(),
+            password: "admin".to_string(),
             mode: ApiMode::Auto,
             interval_secs: DEFAULT_INTERVAL_SECS,
         }
@@ -478,6 +478,10 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_login_password_is_admin() {
+        assert_eq!(super::AppConfig::default().password, "admin");
+    }
     use super::*;
 
     #[test]

@@ -13,6 +13,63 @@ pub const MUTED: u32 = 0x9AAABD;
 pub const DOWNLOAD: u32 = 0x60A5FA;
 pub const UPLOAD: u32 = 0x2DD4BF;
 
+#[derive(Clone, Copy)]
+pub enum ControlIcon {
+    Pin,
+    Eye,
+}
+
+pub struct IconHint(pub &'static str);
+impl Render for IconHint {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .text_color(rgb(TEXT))
+            .text_size(px(12.0))
+            .child(self.0)
+    }
+}
+
+/// Vector strokes avoid platform-specific emoji rendering and external icon/font assets.
+pub fn control_icon(icon: ControlIcon, scale: f32, active: bool) -> impl Element {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let p = |x: f32, y: f32| bounds.origin + gpui::point(px(x * scale), px(y * scale));
+            let mut path = gpui::PathBuilder::stroke(px(1.5 * scale));
+            match icon {
+                ControlIcon::Pin => {
+                    path.move_to(p(6., 3.));
+                    path.line_to(p(14., 3.));
+                    path.move_to(p(7., 3.));
+                    path.line_to(p(7., 8.));
+                    path.line_to(p(4., 12.));
+                    path.line_to(p(16., 12.));
+                    path.line_to(p(13., 8.));
+                    path.line_to(p(13., 3.));
+                    path.move_to(p(10., 12.));
+                    path.line_to(p(10., 18.));
+                }
+                ControlIcon::Eye => {
+                    path.move_to(p(2., 10.));
+                    path.curve_to(p(18., 10.), p(10., 0.));
+                    path.curve_to(p(2., 10.), p(10., 20.));
+                    path.move_to(p(7., 10.));
+                    path.curve_to(p(13., 10.), p(10., 4.));
+                    path.curve_to(p(7., 10.), p(10., 16.));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(if active { DOWNLOAD } else { MUTED }));
+            }
+        },
+    )
+    .size(px(20.0 * scale))
+}
+
 pub fn metric(label: &str, value: &str, color: u32, scale: f32) -> impl IntoElement {
     let (number, unit) = value.rsplit_once(' ').unwrap_or((value, ""));
     div()

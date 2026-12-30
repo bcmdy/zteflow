@@ -45,6 +45,50 @@ pub fn set_always_on_top(_window: &Window, _on: bool) -> bool {
 /// 当前平台是否支持置顶与透明度。
 pub const WINDOW_EFFECTS_SUPPORTED: bool = cfg!(windows);
 
+#[cfg(any(windows, test))]
+fn taskbar_style(style: u32) -> u32 {
+    // TOOLWINDOW excludes taskbar/Alt+Tab; preserve layered/topmost and all unrelated bits.
+    (style | 0x00000080) & !0x00040000
+}
+
+#[cfg(windows)]
+pub fn set_taskbar_hidden(window: &Window) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, SetLastError},
+        UI::WindowsAndMessaging::*,
+    };
+    let Some(handle) = hwnd(window) else {
+        return false;
+    };
+    // SAFETY: the HWND belongs to the live GPUI window on the UI thread. No hide/show or activation.
+    unsafe {
+        SetLastError(0);
+        let old = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        if old == 0 && GetLastError() != 0 {
+            return false;
+        }
+        SetLastError(0);
+        let previous = SetWindowLongPtrW(handle, GWL_EXSTYLE, taskbar_style(old as u32) as isize);
+        if previous == 0 && GetLastError() != 0 {
+            return false;
+        }
+        SetWindowPos(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_taskbar_hidden(_window: &Window) -> bool {
+    false
+}
+
 /// 显示 / 隐藏窗口。
 ///
 /// Windows 下用 `ShowWindowAsync(SW_HIDE / SW_RESTORE)`：隐藏后 HWND 保留，
@@ -352,6 +396,19 @@ mod aspect {
 #[cfg(test)]
 mod tests {
     use super::{clamp_opacity, constrained_size};
+
+    #[test]
+    fn taskbar_hiding_preserves_other_effects() {
+        let original = 0x00040000 | 0x00080000 | 0x00000008;
+        assert_eq!(
+            super::taskbar_style(original),
+            0x00080000 | 0x00000008 | 0x00000080
+        );
+        assert_eq!(
+            super::taskbar_style(super::taskbar_style(original)),
+            super::taskbar_style(original)
+        );
+    }
 
     #[test]
     fn aspect_size_uses_one_scale_and_screen_limit() {
