@@ -93,6 +93,8 @@ pub fn set_taskbar_hidden(_window: &Window) -> bool {
 ///
 /// Windows 下用 `ShowWindowAsync(SW_HIDE / SW_RESTORE)`：隐藏后 HWND 保留，
 /// 托盘或菜单可以再次 `SW_RESTORE` 显示。
+/// 仅用于已完成初始布局的窗口；不能替代 GPUI 创建时的 `show: true`，
+/// 否则 Windows 后端缓存的初始位置与尺寸不会应用。
 #[cfg(windows)]
 pub fn set_window_visible(window: &Window, visible: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, ShowWindowAsync};

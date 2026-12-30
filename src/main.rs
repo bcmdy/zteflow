@@ -62,6 +62,13 @@ fn top_right_bounds(window_size: gpui::Size<gpui::Pixels>, cx: &App) -> gpui::Bo
             size: gpui::size(px(1920.0), px(1080.0)),
         });
 
+    fit_top_right_bounds(window_size, visible)
+}
+
+fn fit_top_right_bounds(
+    window_size: gpui::Size<gpui::Pixels>,
+    visible: gpui::Bounds<gpui::Pixels>,
+) -> gpui::Bounds<gpui::Pixels> {
     let fit = (f32::from(visible.size.width - px(SCREEN_MARGIN * 2.0))
         / f32::from(window_size.width))
     .min(f32::from(visible.size.height - px(SCREEN_MARGIN * 2.0)) / f32::from(window_size.height))
@@ -75,6 +82,18 @@ fn top_right_bounds(window_size: gpui::Size<gpui::Pixels>, cx: &App) -> gpui::Bo
         visible.origin.y + margin / 2.0,
     );
     gpui::Bounds::new(origin, gpui::size(width, height))
+}
+
+/// GPUI's Windows backend only applies the requested placement when `show` is true.
+/// Native ShowWindowAsync on an initially hidden HWND would expose CW_USEDEFAULT bounds.
+/// Keep this shared by all windows; taskbar styles are applied in the root constructor.
+fn initial_window_options(bounds: gpui::Bounds<gpui::Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        show: true,
+        focus: true,
+        ..Default::default()
+    }
 }
 
 struct EmptyAssets;
@@ -732,21 +751,15 @@ impl ZteFlowApp {
         );
         let result = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("ZteFlow 设置".into()),
                     ..Default::default()
                 }),
-                show: !cfg!(windows),
-                focus: true,
                 window_min_size: Some(size(px(360.0), px(460.0))),
-                ..Default::default()
+                ..initial_window_options(bounds)
             },
             move |window, cx| {
                 zteflow::platform::set_taskbar_hidden(window);
-                if cfg!(windows) {
-                    set_window_visible(window, true);
-                }
                 let cancel_tx = opacity_tx.clone();
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = cancel_tx.send(opacity);
@@ -789,21 +802,15 @@ impl ZteFlowApp {
         let bounds = top_right_bounds(size(px(440.0), px(620.0)), cx);
         let result = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("ZteFlow 设备详情".into()),
                     ..Default::default()
                 }),
-                show: !cfg!(windows),
-                focus: true,
                 window_min_size: Some(size(px(360.0), px(400.0))),
-                ..Default::default()
+                ..initial_window_options(bounds)
             },
             move |window, cx| {
                 zteflow::platform::set_taskbar_hidden(window);
-                if cfg!(windows) {
-                    set_window_visible(window, true);
-                }
                 window.on_window_should_close(cx, move |_, _| {
                     let _ = tx.send(());
                     true
@@ -1325,16 +1332,13 @@ fn main() {
             let bounds = top_right_bounds(size(px(MAIN_WINDOW_WIDTH), px(MAIN_WINDOW_HEIGHT)), cx);
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("ZteFlow".into()),
                         appears_transparent: true,
                         ..Default::default()
                     }),
                     window_decorations: Some(WindowDecorations::Client),
-                    show: !cfg!(windows),
-                    focus: true,
-                    ..Default::default()
+                    ..initial_window_options(bounds)
                 },
                 |window, cx| {
                     zteflow::platform::set_taskbar_hidden(window);
@@ -1355,9 +1359,6 @@ fn main() {
                         false
                     });
                     app.update(cx, |app, cx| app.start_poller(cx));
-                    if cfg!(windows) {
-                        set_window_visible(window, true);
-                    }
 
                     // 定时事件泵：托盘菜单、轮询数据、设置回传都在 GPUI 主线程处理。
                     // 窗口隐藏时 GPUI 可能降低/暂停帧刷新，但定时任务仍会唤醒主线程，
@@ -1436,6 +1437,67 @@ fn main() {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+
+    #[test]
+    fn startup_windows_apply_requested_bounds_instead_of_os_defaults() {
+        for (width, height) in [
+            (MAIN_WINDOW_WIDTH, MAIN_WINDOW_HEIGHT),
+            (SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT),
+            (440.0, 620.0),
+        ] {
+            let bounds = gpui::Bounds::new(
+                gpui::point(px(1220.0), px(8.0)),
+                size(px(width), px(height)),
+            );
+            let options = initial_window_options(bounds);
+            assert!(
+                options.show,
+                "hidden Windows creation caches rather than applies placement"
+            );
+            assert!(options.focus);
+            let Some(WindowBounds::Windowed(actual)) = options.window_bounds else {
+                panic!("missing initial placement");
+            };
+            assert_eq!(actual, bounds);
+        }
+    }
+
+    #[test]
+    fn startup_position_uses_work_area_not_full_screen() {
+        let desired = size(px(MAIN_WINDOW_WIDTH), px(MAIN_WINDOW_HEIGHT));
+        let work = gpui::Bounds::new(
+            gpui::point(px(40.0), px(48.0)),
+            size(px(1880.0), px(1032.0)),
+        );
+        let actual = fit_top_right_bounds(desired, work);
+        assert_eq!(actual.size, desired);
+        assert_eq!(actual.origin, gpui::point(px(1524.0), px(56.0)));
+        let negative = gpui::Bounds::new(
+            gpui::point(px(-1920.0), px(-200.0)),
+            size(px(1920.0), px(1080.0)),
+        );
+        assert_eq!(
+            fit_top_right_bounds(desired, negative).origin,
+            gpui::point(px(-396.0), px(-192.0))
+        );
+    }
+
+    #[test]
+    fn startup_size_fits_small_work_area_without_breaking_ratio() {
+        let work = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(640.0), px(240.0)));
+        let actual =
+            fit_top_right_bounds(size(px(MAIN_WINDOW_WIDTH), px(MAIN_WINDOW_HEIGHT)), work);
+        assert!(
+            (f32::from(actual.size.width) / f32::from(actual.size.height)
+                - MAIN_WINDOW_WIDTH / MAIN_WINDOW_HEIGHT)
+                .abs()
+                < 0.001
+        );
+        assert!(actual.origin.x >= work.origin.x);
+        assert!(actual.origin.y >= work.origin.y);
+        assert!(actual.right() <= work.right());
+        assert!(actual.bottom() <= work.bottom());
+    }
 
     #[test]
     fn opacity_slider_maps_and_clamps_actual_track() {
