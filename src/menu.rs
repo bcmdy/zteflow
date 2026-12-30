@@ -14,6 +14,8 @@ pub enum MenuAction {
     ToggleWindow,
     /// 立即触发一次轮询
     Refresh,
+    /// 打开独立设备详情窗口
+    OpenDetails,
     /// 打开设置窗口
     OpenSettings,
     /// 切换窗口置顶
@@ -47,6 +49,11 @@ pub const MENU_SPECS: &[MenuSpec] = &[
         checkable: false,
     },
     MenuSpec {
+        action: MenuAction::OpenDetails,
+        label: "设备详情",
+        checkable: false,
+    },
+    MenuSpec {
         action: MenuAction::OpenSettings,
         label: "设置",
         checkable: false,
@@ -71,6 +78,7 @@ pub fn muda_id(action: MenuAction) -> &'static str {
     match action {
         MenuAction::ToggleWindow => "zteflow.toggle",
         MenuAction::Refresh => "zteflow.refresh",
+        MenuAction::OpenDetails => "zteflow.details",
         MenuAction::OpenSettings => "zteflow.settings",
         MenuAction::ToggleAlwaysOnTop => "zteflow.always_on_top",
         MenuAction::Exit => "zteflow.exit",
@@ -94,6 +102,9 @@ pub fn build_tray_menu() -> (Menu, CheckMenuItem, usize) {
     let mut always_on_top = None;
     let mut plain_count = 0usize;
     for spec in MENU_SPECS {
+        if EXIT_HAS_SEPARATOR && spec.action == MenuAction::Exit {
+            let _ = menu.append(&PredefinedMenuItem::separator());
+        }
         if spec.checkable {
             let item = CheckMenuItem::with_id(muda_id(spec.action), spec.label, true, false, None);
             let _ = menu.append(&item);
@@ -104,8 +115,6 @@ pub fn build_tray_menu() -> (Menu, CheckMenuItem, usize) {
             plain_count += 1;
         }
     }
-    // 「退出」前的分隔线
-    let _ = menu.append(&PredefinedMenuItem::separator());
     (
         menu,
         always_on_top.expect("菜单定义中必须包含可勾选项"),
