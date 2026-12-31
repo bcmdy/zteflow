@@ -75,8 +75,8 @@ fn tray_menu_has_one_item_per_action() {
 fn tooltip_reports_status_and_summary() {
     assert_eq!(tray_tooltip(Indicator::Online, ""), "ZteFlow · 在线");
     assert_eq!(
-        tray_tooltip(Indicator::Relogging, "↑ 0 B/s ↓ 0 B/s"),
-        "ZteFlow · 重登中 · ↑ 0 B/s ↓ 0 B/s"
+        tray_tooltip(Indicator::Relogging, "↑ 0 b/s ↓ 0 b/s"),
+        "ZteFlow · 重登中 · ↑ 0 b/s ↓ 0 b/s"
     );
     assert_eq!(tray_tooltip(Indicator::Offline, ""), "ZteFlow · 离线");
 }

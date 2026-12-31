@@ -14,8 +14,8 @@ type ChartPoints = (
 
 pub const CAPACITY: usize = 60;
 
-/// 将速率上限向上取整为 1 / 2 / 5 × 10ⁿ；溢出时使用 u64::MAX。
-/// 不依赖历史状态，空图和全零图的上限均至少为 1。
+/// 将任意数值上限向上取整为 1 / 2 / 5 × 10ⁿ；溢出时使用 u64::MAX。
+/// 不依赖历史状态，空图和全零图的上限均至少为 1。速率图请用 [`nice_rate_axis_max`]。
 pub fn nice_axis_max(max_rate: u64) -> u64 {
     let max_rate = max_rate.max(1);
     let mut magnitude = 1u64;
@@ -31,9 +31,52 @@ pub fn nice_axis_max(max_rate: u64) -> u64 {
     u64::MAX
 }
 
-/// 与图表绘制一致的纵轴上限；主视图可传入 format_rate 显示轴标签。
+/// 把比特/秒的纵轴上限向上取整为 `format_rate` 能整洁显示的刻度。
+///
+/// 在 `format_rate` 使用的 1024 进制单位（b/s、Kb/s、Mb/s、Gb/s、Tb/s）下，
+/// 取不小于实际上限的最小整洁值 `{1,2,4,5,8} × 10ᵏ × 1024ⁿ`（k ≤ 2）：
+/// 轴上限与中点标签都是最多一位小数的整洁值（如 8 Kb/s → 上限 8 Kb/s、中点 4 Kb/s；
+/// 实测 16 Kb/s → 上限 20 Kb/s、中点 10 Kb/s）。空图 / 全零图至少为 `1 Kb/s`。
+/// 超出 `{1,2,4,5,8} × 500 Tb/s` 的异常大值退回按 Tb/s 十进制 1/2/5 取整；
+/// 结果饱和到 `u64::MAX`，不会溢出回绕。
+pub fn nice_rate_axis_max(bits_per_sec: u64) -> u64 {
+    const MANTISSAS: [u128; 14] = [1, 2, 4, 5, 8, 10, 20, 40, 50, 80, 100, 200, 400, 500];
+    let raw = (bits_per_sec.max(1024)) as u128;
+    let mut best: Option<u128> = None;
+    let mut unit = 1u128;
+    for _ in 0..5 {
+        for mantissa in MANTISSAS {
+            let candidate = unit * mantissa;
+            if candidate >= raw && best.is_none_or(|b| candidate < b) {
+                best = Some(candidate);
+            }
+        }
+        unit *= 1024;
+    }
+    if let Some(axis) = best {
+        return axis.min(u64::MAX as u128) as u64;
+    }
+    // 超出 {1,2,4,5,8}×500 Tb/s：按 Tb/s 做十进制 1/2/5 取整。
+    let tb = 1024u128.pow(4);
+    let scaled = raw.div_ceil(tb);
+    let mut magnitude = 1u128;
+    while magnitude <= scaled / 10 {
+        magnitude *= 10;
+    }
+    let mut limit = u128::MAX;
+    for multiplier in [1u128, 2, 5, 10] {
+        let candidate = magnitude.saturating_mul(multiplier);
+        if candidate >= scaled {
+            limit = candidate;
+            break;
+        }
+    }
+    limit.saturating_mul(tb).min(u64::MAX as u128) as u64
+}
+
+/// 与图表绘制一致的纵轴上限（单位：比特/秒，与 `format_rate` 的显示单位一致）。
 pub fn rate_chart_axis_max(buffer: &RingBuffer) -> u64 {
-    nice_axis_max(buffer.max_rate())
+    nice_rate_axis_max(buffer.max_rate())
 }
 
 fn chart_scale(scale: f32) -> f32 {
@@ -300,6 +343,82 @@ mod tests {
     }
 
     #[test]
+    fn bitrate_samples_share_rate_axis_units() {
+        // 固件上报 1024 B/s，原厂网页显示 8 Kb/s；图表采样与纵轴必须使用同一比特单位。
+        let mut b = RingBuffer::new();
+        b.push(Sample {
+            tx: crate::parse::to_bits_per_sec(1024),
+            rx: crate::parse::to_bits_per_sec(2048),
+        });
+        assert_eq!(b.max_rate(), 16384);
+        // 纵轴上限按比特单位取整，标签恰好是整洁的 1/2/5 刻度，中点同样整洁。
+        let axis_max = rate_chart_axis_max(&b);
+        assert_eq!(axis_max, 20480);
+        assert_eq!(crate::parse::format_rate(axis_max), "20 Kb/s");
+        assert_eq!(crate::parse::format_rate(axis_max / 2), "10 Kb/s");
+    }
+
+    #[test]
+    fn nice_rate_axis_max_gives_clean_vendor_unit_labels() {
+        use crate::parse::format_rate;
+        // (实际比特/秒, 期望纵轴上限, 期望上限标签)
+        for (bits, expected_max, expected_label) in [
+            (0u64, 1024, "1 Kb/s"),
+            (1, 1024, "1 Kb/s"),
+            (4096, 4096, "4 Kb/s"),
+            (8192, 8192, "8 Kb/s"),
+            (8193, 10240, "10 Kb/s"),
+            (16384, 20480, "20 Kb/s"),
+            (16385, 20480, "20 Kb/s"),
+            (51200, 51200, "50 Kb/s"),
+            (51201, 81920, "80 Kb/s"),
+            (524288, 1_048_576, "1 Mb/s"),
+            (1_000_000, 1_048_576, "1 Mb/s"),
+            (8_388_608, 8_388_608, "8 Mb/s"),
+            (134_217_728, 209_715_200, "200 Mb/s"),
+            (1_073_741_824, 1_073_741_824, "1 Gb/s"),
+            (68_719_476_736, 85_899_345_920, "80 Gb/s"),
+            (u64::MAX, u64::MAX, "16777216 Tb/s"),
+        ] {
+            let axis = nice_rate_axis_max(bits);
+            assert_eq!(axis, expected_max, "axis max for {bits} bit/s");
+            assert_eq!(format_rate(axis), expected_label);
+        }
+        // 对任意上限：取整结果不低于实际值；上限与中点标签都是最多一位小数的整洁值。
+        for bits in [
+            0u64,
+            1,
+            511,
+            512,
+            513,
+            1024,
+            1025,
+            5000,
+            9999,
+            10000,
+            10_001,
+            123_456,
+            777_777,
+            9_999_999,
+            123_456_789,
+            8_589_934_592,
+            68_719_476_736,
+            1 << 50,
+        ] {
+            let axis = nice_rate_axis_max(bits);
+            assert!(axis >= bits.max(1024), "axis {axis} must cover {bits}");
+            for label in [format_rate(axis), format_rate(axis / 2)] {
+                let number = label.split(' ').next().unwrap();
+                let decimals = number.split('.').nth(1).map(str::len).unwrap_or(0);
+                assert!(
+                    decimals <= 1,
+                    "axis label should be clean, got {label} for {bits}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn nice_axis_max_rounds_up_without_overflow() {
         for (rate, expected) in [
             (0, 1),
@@ -315,9 +434,14 @@ mod tests {
             assert_eq!(nice_axis_max(rate), expected);
         }
         let mut buffer = RingBuffer::new();
-        assert_eq!(rate_chart_axis_max(&buffer), 1);
+        // 空图的纵轴上限按比特单位取整洁值：1 Kb/s。
+        assert_eq!(rate_chart_axis_max(&buffer), 1024);
         buffer.push(Sample { tx: 118, rx: 40 });
-        assert_eq!(rate_chart_axis_max(&buffer), 200);
+        assert_eq!(rate_chart_axis_max(&buffer), 1024);
+        buffer.push(Sample { tx: 8192, rx: 40 });
+        assert_eq!(rate_chart_axis_max(&buffer), 8192);
+        buffer.push(Sample { tx: 8193, rx: 40 });
+        assert_eq!(rate_chart_axis_max(&buffer), 10240);
     }
 
     #[test]

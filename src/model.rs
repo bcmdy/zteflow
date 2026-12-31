@@ -397,9 +397,10 @@ impl AppState {
     pub fn apply_core_update(&mut self, update: CoreUpdate) {
         match update {
             CoreUpdate::Sample(status) => {
+                // 图表与数值统一用比特/秒，保证纵轴刻度与上方速率数字同单位。
                 self.chart.push(Sample {
-                    tx: status.effective_tx_thrpt(),
-                    rx: status.effective_rx_thrpt(),
+                    tx: status.effective_tx_bitrate(),
+                    rx: status.effective_rx_bitrate(),
                 });
                 self.last_error = None;
                 self.consecutive_failures = 0;
@@ -424,8 +425,8 @@ impl AppState {
             Some(s) if self.last_error.is_none() => format!(
                 "ZteFlow · {} · ↑ {} ↓ {} · 本次 {}",
                 self.indicator().label(),
-                format_rate(s.effective_tx_thrpt()),
-                format_rate(s.effective_rx_thrpt()),
+                format_rate(s.effective_tx_bitrate()),
+                format_rate(s.effective_rx_bitrate()),
                 format_bytes(s.current_total())
             ),
             _ => format!("ZteFlow · {}", self.indicator().label()),
@@ -438,8 +439,8 @@ impl AppState {
             Some(s) if self.last_error.is_none() => {
                 format!(
                     "↑ {} ↓ {}",
-                    format_rate(s.effective_tx_thrpt()),
-                    format_rate(s.effective_rx_thrpt())
+                    format_rate(s.effective_tx_bitrate()),
+                    format_rate(s.effective_rx_bitrate())
                 )
             }
             _ => String::new(),
@@ -449,8 +450,8 @@ impl AppState {
     pub fn summary_lines(&self) -> Vec<(&'static str, String)> {
         match &self.status {
             Some(s) => vec![
-                ("实时上行", format_rate(s.effective_tx_thrpt())),
-                ("实时下行", format_rate(s.effective_rx_thrpt())),
+                ("实时上行", format_rate(s.effective_tx_bitrate())),
+                ("实时下行", format_rate(s.effective_rx_bitrate())),
                 ("本次流量", format_bytes(s.current_total())),
                 ("在线时长", format_duration(s.online_secs)),
                 (
@@ -530,8 +531,21 @@ mod tests {
         state.apply_core_update(CoreUpdate::Sample(status));
         assert_eq!(state.indicator(), Indicator::Online);
         assert_eq!(state.chart.len(), 1);
-        assert!(state.tooltip().contains("1.00 KB/s"));
+        // 原厂网页把 realtime_*_thrpt（字节/秒）乘以 8 后按比特速率显示：
+        // 1024 B/s → 8192 bit/s → 8 Kb/s，2048 B/s → 16 Kb/s。
+        assert_eq!(
+            state.chart.ordered().next(),
+            Some(Sample {
+                tx: 8192,
+                rx: 16384
+            })
+        );
+        assert!(state.tooltip().contains("↑ 8 Kb/s ↓ 16 Kb/s"));
         assert!(state.tooltip().contains("本次 1.46 KB"));
+        let lines = state.summary_lines();
+        assert_eq!(lines[0].1, "8 Kb/s");
+        assert_eq!(lines[1].1, "16 Kb/s");
+        assert_eq!(lines[2].1, "1.46 KB");
         state.apply_core_update(CoreUpdate::Failed("x".into()));
         assert_eq!(state.indicator(), Indicator::Offline);
         assert!(state.tooltip().contains("离线"));
@@ -546,6 +560,7 @@ mod tests {
         .unwrap();
         state.apply_core_update(CoreUpdate::Sample(status));
         assert_eq!(state.indicator(), Indicator::Offline);
-        assert!(state.tooltip().contains("↑ 0 B/s ↓ 0 B/s"));
+        assert!(state.tooltip().contains("↑ 0 b/s ↓ 0 b/s"));
+        assert_eq!(state.chart.ordered().next(), Some(Sample { tx: 0, rx: 0 }));
     }
 }

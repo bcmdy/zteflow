@@ -1121,7 +1121,7 @@ impl Render for ZteFlowApp {
                     .line_height(px(10.0 * scale))
                     .text_color(rgb(MUTED))
                     .child(format!(
-                        "纵轴 0–{} · 60 点 / 约 {} 分 {} 秒",
+                        "纵轴 0–{}（比特速率）· 60 点 / 约 {} 分 {} 秒",
                         zteflow::parse::format_rate(rate_chart_axis_max(&self.state.chart)),
                         duration / 60,
                         duration % 60

@@ -202,8 +202,8 @@ monthly_tx_bytes,monthly_rx_bytes,monthly_time,date_month
 
 | 接口原始字段 | `#home` / `#traffic_statistics` 展示 | 说明 |
 |---|---|---|
-| `realtime_tx_thrpt` | 实时上行 | 字节/秒 |
-| `realtime_rx_thrpt` | 实时下行 | 字节/秒 |
+| `realtime_tx_thrpt` | 实时上行 | 字节/秒（原厂网页先 ×8 后按比特速率显示） |
+| `realtime_rx_thrpt` | 实时下行 | 字节/秒（原厂网页先 ×8 后按比特速率显示） |
 | `realtime_tx_bytes` | 本次上传 | 字节 |
 | `realtime_rx_bytes` | 本次下载 | 字节 |
 | `realtime_time` | 本次在线时长 | 秒 |
@@ -222,7 +222,21 @@ monthly_tx_bytes,monthly_rx_bytes,monthly_time,date_month
 在线时长   = currentConnectedTime
 ```
 
-空字符串按 `0` 处理。单位换算：1024 进制 B / KB / MB / GB，速率 B/s / KB/s / MB/s。
+空字符串按 `0` 处理。累计流量按 1024 进制 B / KB / MB / GB 显示（与网页一致）；**实时速率按原厂网页算法显示**：
+
+```text
+固件 realtime_tx_thrpt / realtime_rx_thrpt = 字节/秒
+原厂 transUnit(rate, true) → getDisplayVolume1(v, true)：
+    v = v × 8                         // 先换算成比特/秒
+    依次尝试 Tb/s、Gb/s、Mb/s、Kb/s（1024 进制），当前单位数值 < 0.5 则退回更小单位
+    四舍五入保留最多两位小数，单位 b/s、Kb/s、Mb/s、Gb/s、Tb/s
+例：固件上报 1024（字节/秒）→ 8192 bit/s → 网页显示 8 Kb/s
+```
+
+ZteFlow 的速率数字、托盘 tooltip 与折线图纵轴统一使用上述比特速率（`parse::to_bits_per_sec` / `format_rate`），
+所以界面数值与网页显示一致；`tx_bytes` / `rx_bytes` / `monthly_*_bytes` 等累计流量仍是原始字节值，不做换算。
+折线图纵轴用 `chart::nice_rate_axis_max` 按同样的比特单位取整洁刻度（如上限 `20 Kb/s`、中点 `10 Kb/s`），
+不再使用旧的十进制取整，避免出现 `19.53 Kb/s` 这类刻度。
 
 **`#traffic_statistics` 流量统计部分可参考的额外字段**（限额提示，可选）：
 
@@ -309,8 +323,8 @@ function a() {
 ┌──────────────────────────────────────┐
 │  ZteFlow                    ● 在线   │
 ├──────────────────────────────────────┤
-│  ↑ 实时上行       1.2 KB/s           │
-│  ↓ 实时下行       8.4 MB/s           │
+│  ↑ 实时上行       1.2 Kb/s           │
+│  ↓ 实时下行       8.4 Mb/s           │
 │  本次流量         1.23 GB            │
 │  在线时长         02:34:11           │
 │  本月流量         18.7 GB (36%)      │  ← 限额开启时显示百分比
@@ -356,6 +370,7 @@ function a() {
 - 两条线：上行、下行，颜色区分（如蓝=下行、橙=上行）。
 - 用 GPUI 自绘（`paint` / `Canvas` 或 `Svg` 路径），**不引入图表库 / eCharts / plotters 等重依赖**。
 - 纵轴自动按当前最大值缩放，横轴固定窗口；可不显示刻度，只显示简单网格线。
+- 采样值与纵轴刻度统一使用原厂比特速率单位（b/s、Kb/s、Mb/s、Gb/s、Tb/s）；纵轴上限按 `1/2/4/5/8 × 10ᵏ` 取整，保证上限与中点标签都是整洁值（空图为 `1 Kb/s`）。
 - 窗口隐藏或折叠时不推进采样（省 CPU）。
 
 ### 3.4 其它必需功能
@@ -603,7 +618,7 @@ zteflow/
 
 | 用例 | 输入 | 期望 |
 |---|---|---|
-| 正常响应 | `realtime_tx_thrpt:"1024", realtime_rx_thrpt:"2048", ...` | 上行 1 KB/s、下行 2 KB/s |
+| 正常响应 | `realtime_tx_thrpt:"1024", realtime_rx_thrpt:"2048", ...` | 上行 8 Kb/s、下行 16 Kb/s（原厂 transUnit 按比特速率显示） |
 | 空字符串字段 | `realtime_tx_bytes:""` | 按 0 处理，不 panic |
 | 本次总流量 | `currentReceived:1000, currentSent:500` | 1500 B |
 | 本月总流量 | `monthlyReceived:..., monthlySent:...` | 两者相加 |
@@ -624,7 +639,8 @@ zteflow/
 | 空缓冲 | 不 panic，绘制空白网格 |
 | 推入 1~60 个点 | 按序保留 |
 | 推入 61~100 个点 | 自动丢弃最旧，长度恒为 60 |
-| 全 0 速率 | 纵轴最大值至少 1，避免除零 |
+| 全 0 速率 | 纵轴上限至少 `1 Kb/s`，避免除零且标签整洁 |
+| 比特速率刻度 | 固件 1024 B/s → 采样 8192 bit/s；实测 16384 bit/s → 纵轴上限 `20 Kb/s`、中点 `10 Kb/s` |
 
 ### 7.3 `device.rs` 请求封装要点
 

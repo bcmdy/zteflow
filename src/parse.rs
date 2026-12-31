@@ -22,7 +22,9 @@ pub enum SessionState {
 pub struct Status {
     pub session: SessionState,
     pub connected: bool,
+    /// 固件 `realtime_tx_thrpt` 原始值，单位字节/秒。
     pub tx_thrpt: u64,
+    /// 固件 `realtime_rx_thrpt` 原始值，单位字节/秒。
     pub rx_thrpt: u64,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
@@ -50,6 +52,16 @@ impl Status {
 
     pub fn effective_rx_thrpt(&self) -> u64 {
         if self.connected { self.rx_thrpt } else { 0 }
+    }
+
+    /// 与原厂网页一致的实时上行比特速率：`realtime_tx_thrpt`（字节/秒）× 8。
+    pub fn effective_tx_bitrate(&self) -> u64 {
+        to_bits_per_sec(self.effective_tx_thrpt())
+    }
+
+    /// 与原厂网页一致的实时下行比特速率：`realtime_rx_thrpt`（字节/秒）× 8。
+    pub fn effective_rx_bitrate(&self) -> u64 {
+        to_bits_per_sec(self.effective_rx_thrpt())
     }
 }
 
@@ -234,8 +246,42 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn format_rate(bytes_per_sec: u64) -> String {
-    format!("{}/s", format_bytes(bytes_per_sec))
+/// 固件 `realtime_tx_thrpt` / `realtime_rx_thrpt` 上报的是字节/秒；
+/// 原厂网页会先乘以 8 换算成比特/秒再显示。
+pub const BITS_PER_BYTE: u64 = 8;
+
+/// 字节/秒 → 比特/秒（饱和运算，避免异常大值溢出）。
+pub fn to_bits_per_sec(bytes_per_sec: u64) -> u64 {
+    bytes_per_sec.saturating_mul(BITS_PER_BYTE)
+}
+
+/// 按原厂 `home.js` / `traffic_statistics.js` 的 `transUnit(rate, true)` 规则格式化比特速率：
+/// 1024 进制，依次尝试 Tb/s、Gb/s、Mb/s、Kb/s，当前单位数值不足 0.5 时退回更小单位；
+/// 四舍五入到最多两位小数并去掉多余的 0，与网页显示的数字一致
+/// （例如固件上报 1024 字节/秒，网页显示 `8 Kb/s`）。
+///
+/// 入参是比特/秒；固件原始字节/秒请先经 [`Status::effective_tx_bitrate`] 或
+/// [`to_bits_per_sec`] 换算。
+pub fn format_rate(bits_per_sec: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let bits = bits_per_sec as f64;
+    let (value, unit) = if bits / TB >= 0.5 {
+        (bits / TB, "Tb/s")
+    } else if bits / GB >= 0.5 {
+        (bits / GB, "Gb/s")
+    } else if bits / MB >= 0.5 {
+        (bits / MB, "Mb/s")
+    } else if bits / KB >= 0.5 {
+        (bits / KB, "Kb/s")
+    } else {
+        (bits, "b/s")
+    };
+    // 与原厂 roundToTwoDecimalNumber 一致：Math.round(x * 100) / 100。
+    let rounded = (value * 100.0).round() / 100.0;
+    format!("{rounded} {unit}")
 }
 
 pub fn format_duration(secs: u64) -> String {
@@ -430,8 +476,12 @@ mod tests {
         let s = parse_status(sample()).unwrap();
         assert_eq!(s.session, SessionState::Ok);
         assert!(s.connected);
-        assert_eq!(format_rate(s.effective_tx_thrpt()), "1.00 KB/s");
-        assert_eq!(format_rate(s.effective_rx_thrpt()), "2.00 KB/s");
+        assert_eq!(s.effective_tx_thrpt(), 1024);
+        assert_eq!(s.effective_rx_thrpt(), 2048);
+        assert_eq!(s.effective_tx_bitrate(), 8192);
+        assert_eq!(s.effective_rx_bitrate(), 16384);
+        assert_eq!(format_rate(s.effective_tx_bitrate()), "8 Kb/s");
+        assert_eq!(format_rate(s.effective_rx_bitrate()), "16 Kb/s");
         assert_eq!(s.current_total(), 1500);
         assert_eq!(s.monthly_total(), 12000);
         assert_eq!(format_duration(s.online_secs), "01:01:01");
@@ -450,6 +500,8 @@ mod tests {
         assert_eq!(s.monthly_total(), 0);
         assert_eq!(s.effective_tx_thrpt(), 0);
         assert_eq!(s.effective_rx_thrpt(), 0);
+        assert_eq!(s.effective_tx_bitrate(), 0);
+        assert_eq!(s.effective_rx_bitrate(), 0);
         assert_eq!(format_duration(s.online_secs), "00:00:00");
     }
 
@@ -471,6 +523,8 @@ mod tests {
         assert!(!s.connected);
         assert_eq!(s.effective_tx_thrpt(), 0);
         assert_eq!(s.effective_rx_thrpt(), 0);
+        assert_eq!(s.effective_tx_bitrate(), 0);
+        assert_eq!(s.effective_rx_bitrate(), 0);
         assert_eq!(s.tx_thrpt, 1024);
         assert_eq!(s.rx_thrpt, 2048);
     }
@@ -524,6 +578,56 @@ mod tests {
         }"#;
         let time_limit = parse_status(time_body).unwrap().limit.unwrap();
         assert_eq!(time_limit.total, 3600);
+    }
+
+    #[test]
+    fn format_rate_matches_vendor_transunit_in_bits() {
+        // 期望值由原厂 lib.js 的 transUnit(rate, true) → getDisplayVolume1(v, true) 实跑得到：
+        // 先 ×8 转比特/秒，再按 1024 进制与 0.5 阈值选单位，最多保留两位小数。
+        assert_eq!(to_bits_per_sec(0), 0);
+        assert_eq!(to_bits_per_sec(1024), 8192);
+        assert_eq!(to_bits_per_sec(u64::MAX), u64::MAX);
+        // (固件上报的字节/秒, 原厂网页显示)
+        for (bytes_per_sec, vendor) in [
+            (0u64, "0 b/s"),
+            (1, "8 b/s"),
+            (50, "400 b/s"),
+            (63, "504 b/s"),
+            (64, "0.5 Kb/s"),
+            (100, "0.78 Kb/s"),
+            (511, "3.99 Kb/s"),
+            (512, "4 Kb/s"),
+            (1023, "7.99 Kb/s"),
+            (1024, "8 Kb/s"),
+            (2048, "16 Kb/s"),
+            (4096, "32 Kb/s"),
+            (16384, "128 Kb/s"),
+            (100_000, "0.76 Mb/s"),
+            (131_072, "1 Mb/s"),
+            (1_000_000, "7.63 Mb/s"),
+            (1_048_576, "8 Mb/s"),
+            (1_048_577, "8 Mb/s"),
+            (5_000_000, "38.15 Mb/s"),
+            (10_485_760, "80 Mb/s"),
+            (50_000_000, "381.47 Mb/s"),
+            (67_108_864, "0.5 Gb/s"),
+            (100_000_000, "0.75 Gb/s"),
+            (134_217_728, "1 Gb/s"),
+            (536_870_912, "4 Gb/s"),
+            (1_073_741_824, "8 Gb/s"),
+            (10_737_418_240, "80 Gb/s"),
+            (68_719_476_736, "0.5 Tb/s"),
+            (68_719_476_735, "512 Gb/s"),
+        ] {
+            assert_eq!(
+                format_rate(to_bits_per_sec(bytes_per_sec)),
+                vendor,
+                "firmware {bytes_per_sec} B/s should match vendor transUnit output"
+            );
+        }
+        // 饱和运算：异常大值不会溢出回绕。
+        assert_eq!(format_rate(u64::MAX), "16777216 Tb/s");
+        assert!(format_rate(u64::MAX).ends_with("Tb/s"));
     }
 
     #[test]

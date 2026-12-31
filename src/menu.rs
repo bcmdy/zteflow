@@ -191,8 +191,8 @@ mod tests {
     fn tooltip_includes_status() {
         assert_eq!(tray_tooltip(Indicator::Online, ""), "ZteFlow · 在线");
         assert_eq!(
-            tray_tooltip(Indicator::Offline, "↑ 0 B/s"),
-            "ZteFlow · 离线 · ↑ 0 B/s"
+            tray_tooltip(Indicator::Offline, "↑ 0 b/s"),
+            "ZteFlow · 离线 · ↑ 0 b/s"
         );
     }
 }
